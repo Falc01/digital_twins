@@ -1,4 +1,4 @@
-git add ."""
+"""
 Suíte de Testes Automatizados para o Subsistema de Injeção de Eventos (Doc 02).
 
 Valida os Requisitos Funcionais (RF01 a RF05) e Não-Funcionais (RNF01 e RNF02)
@@ -22,6 +22,9 @@ from src.simulation.events_injection import (
     calculate_events_injection,
     calculate_gaussian_pulse,
     clip_event_magnitude,
+    calculate_itinerant_pulses,
+    get_carnaval_preset_contract,
+    apply_carnaval_gate_inflow_limit,
 )
 from src.simulation.schemas import (
     EventRule,
@@ -433,4 +436,109 @@ def test_carnaval_and_collective_saturation_damping_fruin_helbing():
     # E_calibrado = E / (1.0 + E / (1.5 * 200)) = 900 / (1 + 3) = 225
     assert resp_damped.vector_E_eventos[3] < 300.0, "Blindagem deve amortecer aglomeração impossível"
     assert resp_damped.vector_E_eventos[3] < resp_raw.vector_E_eventos[3]
+
+
+def test_itinerant_pulses_with_distance_matrix_proportional_delay():
+    """Valida cálculo de defasagem temporal proporcional à distância real do grafo (Fix Doc 02)."""
+    # Marcha a 2.0 km/h = 2000 m/h.
+    # Distância 0 -> 1: 200 metros => delay = 200 / 2000 = 0.10h (6 minutos)
+    # Distância 1 -> 3: 600 metros => delay = 600 / 2000 = 0.30h (18 minutos)
+    dist_matrix = np.zeros((4, 4), dtype=np.float64)
+    dist_matrix[0, 1] = 200.0
+    dist_matrix[1, 3] = 600.0
+
+    cortejo = EventRule(
+        event_id="cortejo_afoxe_real_dist",
+        sensor_index=0,
+        peak_hour=16.0,
+        duration_hours=1.0,
+        magnitude=100.0,
+        event_type="ITINERANT",
+        waypoints=[0, 1, 3],
+        march_velocity_kmh=2.0,
+    )
+    caps = [150, 120, 80, 200]
+
+    # Com matriz de distância real
+    pulses = calculate_itinerant_pulses(
+        current_time_hours=16.0,
+        rule=cortejo,
+        node_capacities=caps,
+        distance_matrix=dist_matrix,
+    )
+    assert len(pulses) >= 2
+    tau_0 = next(p[3] for p in pulses if p[0] == 0)
+    tau_1 = next(p[3] for p in pulses if p[0] == 1)
+    tau_3 = next(p[3] for p in pulses if p[0] == 3)
+
+    assert abs(tau_0 - 16.0) < 1e-5
+    assert abs(tau_1 - (16.0 + 0.10)) < 1e-4, f"tau_1 esperado 16.10, obteve {tau_1}"
+    assert abs(tau_3 - (16.0 + 0.40)) < 1e-4, f"tau_3 esperado 16.40, obteve {tau_3}"
+
+    # Sem matriz (fallback 100m por step):
+    # step 0->1: 100m => 0.05h; step 1->3: 100m => 0.05h => tau_3 = 16.10
+    pulses_fallback = calculate_itinerant_pulses(
+        current_time_hours=16.0,
+        rule=cortejo,
+        node_capacities=caps,
+        distance_matrix=None,
+    )
+    tau_fb_3 = next(p[3] for p in pulses_fallback if p[0] == 3)
+    assert abs(tau_fb_3 - (16.0 + 0.10)) < 1e-4
+
+
+def test_carnaval_preset_contract_and_gate_inflow_capping():
+    """Valida o contrato explícito do modo Carnaval e o limitador de portais PMBA (Fix Doc 02)."""
+    contract = get_carnaval_preset_contract()
+    assert contract["gamma_seasonality"] == 2.50
+    assert contract["damping_factor"] == 1.20
+    assert contract["gate_inflow_cap"] == 120.0
+    assert contract["curfew_hours"] == 4.0
+    assert contract["pmba_security_checkpoints"] is True
+
+    # Valida limitador de vazão de portais externos da PMBA
+    raw_inflows = np.array([160.0, 95.0, 210.0, 50.0])
+    capped_inflows = apply_carnaval_gate_inflow_limit(raw_inflows, gate_cap=120.0)
+    assert capped_inflows[0] == 120.0
+    assert capped_inflows[1] == 95.0
+    assert capped_inflows[2] == 120.0
+    assert capped_inflows[3] == 50.0
+
+    # Valida metadata presente na resposta do simulador com preset Carnaval ativo
+    sim = EventsInjectionSimulator(
+        config=EventsInjectionConfig(apply_carnaval_preset=True),
+        calendar_path="/dev/null",
+        agenda_path="/dev/null",
+    )
+    resp = sim.evaluate(current_time_hours=23.0, node_capacities=[150, 120, 80, 200])
+    assert resp.carnaval_preset_applied is True
+    assert resp.carnaval_metadata is not None
+    assert resp.carnaval_metadata["damping_factor"] == 1.20
+
+
+def test_agenda_eventos_json_completeness():
+    """Valida integridade do catálogo agenda_eventos.json pós-correção (Fix Doc 02)."""
+    import json
+    from src.simulation.events_injection import DEFAULT_AGENDA_PATH
+
+    assert os.path.exists(DEFAULT_AGENDA_PATH), "Arquivo agenda_eventos.json deve existir"
+    with open(DEFAULT_AGENDA_PATH, "r", encoding="utf-8") as f:
+        agenda = json.load(f)
+
+    # 1. festa_santa_barbara com magnitude 200.0
+    sb = next((e for e in agenda if e.get("event_id") == "festa_santa_barbara"), None)
+    assert sb is not None
+    assert sb.get("magnitude") == 200.0
+
+    # 2. sao_joao_pelourinho em palcos simultâneos (Terreiro, Pelourinho, Quincas)
+    sj_events = [e for e in agenda if "sao_joao" in e.get("event_id", "")]
+    assert len(sj_events) >= 3, "São João deve conter pelo menos 3 palcos simultâneos"
+    sj_sensors = {e.get("sensor_index") for e in sj_events}
+    assert len(sj_sensors) >= 2, "Palcos de São João devem impactar múltiplos nós"
+
+    # 3. Bloco/cortejo de Carnaval do tipo ITINERANT com waypoints
+    carnaval_it = next((e for e in agenda if "carnaval" in e.get("event_id", "") and e.get("event_type") == "ITINERANT"), None)
+    assert carnaval_it is not None, "Deve haver pelo menos um bloco/cortejo itinerante de Carnaval"
+    assert carnaval_it.get("waypoints") and len(carnaval_it["waypoints"]) >= 2
+
 

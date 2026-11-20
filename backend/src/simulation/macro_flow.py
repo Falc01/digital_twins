@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
+import yaml
 
 from src.simulation.schemas import (
     MacroFlowConfig,
@@ -26,6 +28,10 @@ from src.simulation.schemas import (
 )
 
 logger = logging.getLogger("simulation.macro_flow")
+
+DEFAULT_CONFIG_YAML_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "shared", "config_simulacao.yaml")
+)
 
 
 @dataclass(frozen=True)
@@ -143,11 +149,104 @@ WEATHER_FACTORS: Dict[str, float] = {
     "CHUVA_FORTE": 0.40,
 }
 
+_FACTORS_CACHE: Dict[str, Tuple[Dict[str, float], Dict[str, float]]] = {}
+
+
+def load_season_weather_factors(
+    config_path: Optional[str] = None,
+    use_cache: bool = True,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Carrega dinamicamente os fatores de sazonalidade e clima a partir de config_simulacao.yaml (Doc 01-B).
+    
+    Caso o arquivo YAML não exista ou ocorra erro de leitura/chaves ausentes, recorre aos
+    dicionários padrão SEASON_FACTORS e WEATHER_FACTORS preservando retrocompatibilidade total
+    e aliases em português (VERAO, PRIMAVERA, OUTONO, INVERNO, CHUVA_FRACA, etc.).
+    
+    Args:
+        config_path: Caminho alternativo para o arquivo YAML de configuração.
+        use_cache: Se True, reutiliza leituras em cache quando o path for o padrão.
+        
+    Returns:
+        Tuple[Dict[str, float], Dict[str, float]]: (season_factors, weather_factors) com chaves normalizadas.
+    """
+    target_path = config_path if config_path is not None else DEFAULT_CONFIG_YAML_PATH
+
+    if use_cache and config_path is None and "default" in _FACTORS_CACHE:
+        return _FACTORS_CACHE["default"]
+
+    season_dict = dict(SEASON_FACTORS)
+    weather_dict = dict(WEATHER_FACTORS)
+
+    if os.path.exists(target_path):
+        try:
+            with open(target_path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+            if isinstance(data, dict):
+                sim_data = data.get("simulation", {})
+                mf_data = sim_data.get("macro_flow", {}) if isinstance(sim_data, dict) else {}
+
+                # 1. Sazonalidade
+                raw_seasons = mf_data.get("seasonality", {}) if isinstance(mf_data, dict) else {}
+                if isinstance(raw_seasons, dict):
+                    season_alias_map = {
+                        "SUMMER": ["SUMMER", "VERAO"],
+                        "VERAO": ["SUMMER", "VERAO"],
+                        "SPRING": ["SPRING", "PRIMAVERA"],
+                        "PRIMAVERA": ["SPRING", "PRIMAVERA"],
+                        "AUTUMN": ["AUTUMN", "OUTONO"],
+                        "OUTONO": ["AUTUMN", "OUTONO"],
+                        "WINTER": ["WINTER", "INVERNO"],
+                        "INVERNO": ["WINTER", "INVERNO"],
+                    }
+                    for k, val in raw_seasons.items():
+                        try:
+                            f_val = float(val)
+                            k_upper = str(k).upper().strip()
+                            season_dict[k_upper] = f_val
+                            if k_upper in season_alias_map:
+                                for alias in season_alias_map[k_upper]:
+                                    season_dict[alias] = f_val
+                        except (ValueError, TypeError):
+                            continue
+
+                # 2. Clima
+                raw_weather = mf_data.get("weather", {}) if isinstance(mf_data, dict) else {}
+                if isinstance(raw_weather, dict):
+                    weather_alias_map = {
+                        "SUNNY": ["SUNNY", "SOL"],
+                        "SOL": ["SUNNY", "SOL"],
+                        "LIGHT_RAIN": ["LIGHT_RAIN", "CHUVA_FRACA", "GAROA"],
+                        "CHUVA_FRACA": ["LIGHT_RAIN", "CHUVA_FRACA", "GAROA"],
+                        "GAROA": ["LIGHT_RAIN", "CHUVA_FRACA", "GAROA"],
+                        "HEAVY_RAIN": ["HEAVY_RAIN", "TEMPESTADE", "CHUVA_FORTE"],
+                        "TEMPESTADE": ["HEAVY_RAIN", "TEMPESTADE", "CHUVA_FORTE"],
+                        "CHUVA_FORTE": ["HEAVY_RAIN", "TEMPESTADE", "CHUVA_FORTE"],
+                    }
+                    for k, val in raw_weather.items():
+                        try:
+                            f_val = float(val)
+                            k_upper = str(k).upper().strip()
+                            weather_dict[k_upper] = f_val
+                            if k_upper in weather_alias_map:
+                                for alias in weather_alias_map[k_upper]:
+                                    weather_dict[alias] = f_val
+                        except (ValueError, TypeError):
+                            continue
+        except Exception as e:
+            logger.warning(f"Erro ao carregar fatores sazonais/climáticos de {target_path}: {e}")
+
+    result = (season_dict, weather_dict)
+    if config_path is None:
+        _FACTORS_CACHE["default"] = result
+    return result
+
 
 def calculate_gamma_seasonality(
     season: Optional[str] = None,
     weather: Optional[str] = None,
     manual_gamma: float = 1.0,
+    config_path: Optional[str] = None,
 ) -> float:
     """
     Calcula o multiplicador gamma efetivo integrando sazonalidade, clima e override manual (Doc 01-B).
@@ -158,19 +257,22 @@ def calculate_gamma_seasonality(
         season: Estação do ano ('SUMMER', 'SPRING', 'AUTUMN', 'WINTER', ou PT-BR).
         weather: Intempérie climática ('SUNNY', 'LIGHT_RAIN', 'HEAVY_RAIN', ou PT-BR).
         manual_gamma: Ajuste fino do gestor (padrão: 1.0).
+        config_path: Caminho opcional para arquivo YAML de calibração.
         
     Returns:
         float: Multiplicador global gamma_efetivo >= 0.0.
     """
+    s_factors, w_factors = load_season_weather_factors(config_path=config_path, use_cache=(config_path is None))
+
     gamma_season = 1.0
     if season:
         s_key = season.upper().strip()
-        gamma_season = SEASON_FACTORS.get(s_key, 1.0)
+        gamma_season = s_factors.get(s_key, 1.0)
 
     omega_weather = 1.0
     if weather:
         w_key = weather.upper().strip()
-        omega_weather = WEATHER_FACTORS.get(w_key, 1.0)
+        omega_weather = w_factors.get(w_key, 1.0)
 
     effective_gamma = float(manual_gamma) * float(gamma_season) * float(omega_weather)
     return max(0.0, float(effective_gamma))
@@ -278,6 +380,7 @@ def calculate_multimodal_bairro_population(
     season: Optional[str] = None,
     weather: Optional[str] = None,
     manual_gamma: Optional[float] = None,
+    config_path: Optional[str] = None,
 ) -> BairroPopulation:
     """
     Calcula o volume global de pedestres no Pelourinho N_bairro(t) e a taxa diferencial
@@ -304,6 +407,7 @@ def calculate_multimodal_bairro_population(
         season: Estação do ano (SUMMER, SPRING, AUTUMN, WINTER).
         weather: Fator climático pluviométrico (SUNNY, LIGHT_RAIN, HEAVY_RAIN).
         manual_gamma: Override manual de gamma pelo gestor.
+        config_path: Caminho opcional do arquivo YAML de configuração.
 
     Returns:
         BairroPopulation: Tupla enriquecida com (N_bairro, h(t), delta_N, rate_per_minute, step_minutes, slope).
@@ -312,7 +416,7 @@ def calculate_multimodal_bairro_population(
     if season is not None or weather is not None:
         base_g = manual_gamma if manual_gamma is not None else gamma_seasonality
         gamma_seasonality = calculate_gamma_seasonality(
-            season=season, weather=weather, manual_gamma=base_g
+            season=season, weather=weather, manual_gamma=base_g, config_path=config_path
         )
     elif manual_gamma is not None:
         gamma_seasonality = float(manual_gamma)
@@ -450,6 +554,7 @@ def calculate_bairro_population(
     season: Optional[str] = None,
     weather: Optional[str] = None,
     manual_gamma: Optional[float] = None,
+    config_path: Optional[str] = None,
 ) -> BairroPopulation:
     """
     Calcula o volume global diário de pedestres no Pelourinho N_bairro(t)
@@ -463,7 +568,7 @@ def calculate_bairro_population(
     if season is not None or weather is not None:
         base_g = manual_gamma if manual_gamma is not None else gamma_seasonality
         gamma_seasonality = calculate_gamma_seasonality(
-            season=season, weather=weather, manual_gamma=base_g
+            season=season, weather=weather, manual_gamma=base_g, config_path=config_path
         )
     elif manual_gamma is not None:
         gamma_seasonality = float(manual_gamma)
@@ -490,6 +595,7 @@ def calculate_bairro_population(
             season=season,
             weather=weather,
             manual_gamma=manual_gamma,
+            config_path=config_path,
         )
 
     h_t = calculate_circadian_hour(current_time_hours)
@@ -816,6 +922,7 @@ class MacroFlowSimulator:
         season: Optional[str] = None,
         weather: Optional[str] = None,
         manual_gamma: Optional[float] = None,
+        config_path: Optional[str] = None,
     ) -> MacroFlowResult:
         """Executa um ciclo completo de cálculo analítico e diferencial em O(1) (RNF01, Itens 1 e 2)."""
         if t_hours is None:
@@ -831,7 +938,9 @@ class MacroFlowSimulator:
 
         if active_season is not None or active_weather is not None:
             base_g = active_manual_gamma if active_manual_gamma is not None else gamma
-            gamma = calculate_gamma_seasonality(season=active_season, weather=active_weather, manual_gamma=base_g)
+            gamma = calculate_gamma_seasonality(
+                season=active_season, weather=active_weather, manual_gamma=base_g, config_path=config_path
+            )
         elif active_manual_gamma is not None and active_manual_gamma != 1.0:
             gamma = float(active_manual_gamma)
         
@@ -851,6 +960,7 @@ class MacroFlowSimulator:
             season=active_season,
             weather=active_weather,
             manual_gamma=active_manual_gamma,
+            config_path=config_path,
         )
         N_bairro = pop.N_bairro
         delta_N = pop.delta_N
@@ -942,6 +1052,7 @@ def calculate_macro_flow(
     season: Optional[str] = None,
     weather: Optional[str] = None,
     manual_gamma: Optional[float] = None,
+    config_path: Optional[str] = None,
 ) -> MacroFlowResponse:
     """
     Função principal do Subsistema de Macro-Fluxo (Doc 01, Doc 01-A e Doc 01-B).
@@ -963,7 +1074,7 @@ def calculate_macro_flow(
     if active_season is not None or active_weather is not None:
         base_g = active_manual_gamma if active_manual_gamma is not None else gamma_seasonality
         gamma_seasonality = calculate_gamma_seasonality(
-            season=active_season, weather=active_weather, manual_gamma=base_g
+            season=active_season, weather=active_weather, manual_gamma=base_g, config_path=config_path
         )
     elif active_manual_gamma is not None and active_manual_gamma != 1.0:
         gamma_seasonality = float(active_manual_gamma)
@@ -984,6 +1095,7 @@ def calculate_macro_flow(
         season=active_season,
         weather=active_weather,
         manual_gamma=active_manual_gamma,
+        config_path=config_path,
     )
     
     N_bairro = pop.N_bairro

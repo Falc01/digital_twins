@@ -754,6 +754,9 @@ class EventsInjectionConfig(BaseModel):
     monte_carlo_prob: float = Field(default=0.15, ge=0.0, le=1.0, description="Probabilidade p de manifestação espontânea à tarde")
     min_capacity_ratio: float = Field(default=0.30, ge=0.0, le=1.0, description="Piso mínimo de corte de capacidade (0.30 * N_max)")
     max_capacity_ratio: float = Field(default=0.95, ge=0.0, le=1.0, description="Teto máximo de trava de capacidade (0.95 * N_max)")
+    carnaval_gamma_multiplier: float = Field(default=2.50, ge=1.0, description="Multiplicador gamma sazonal automático no Carnaval")
+    carnaval_gate_inflow_cap: float = Field(default=120.0, ge=10.0, description="Teto de vazão máxima nos portais de revista PMBA")
+    carnaval_curfew_hours: float = Field(default=4.0, ge=0.0, le=24.0, description="Ápice estendido até a madrugada (04h00)")
 
 
 class EventsInjectionRequest(BaseModel):
@@ -809,6 +812,8 @@ class EventsInjectionResponse(BaseModel):
         default_factory=list,
         description="Lista de eventos que contribuíram ativamente com E_j > 0.01",
     )
+    carnaval_preset_applied: bool = Field(default=False, description="Indica se o preset de Carnaval esteve ativo")
+    carnaval_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Metadados operacionais e parâmetros do preset de Carnaval")
 
 
 # ==============================================================================

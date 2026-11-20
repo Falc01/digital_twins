@@ -20,7 +20,10 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 
-dependencies = []
+dependencies = [
+  "numpy>=1.26.0",
+  "pyyaml>=6.0.1",
+]
 
 [project.optional-dependencies]
 web = [
@@ -39,6 +42,7 @@ dev = [
   "pytest>=8.0",
   "ruff>=0.4",
   "pre-commit>=3.7",
+  "httpx>=0.27.0",
 ]
 
 [project.urls]

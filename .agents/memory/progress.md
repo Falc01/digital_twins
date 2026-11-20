@@ -19,3 +19,12 @@
 - [ ] **[PRÓXIMO]** Commit e push para `origin/main` com as 12 mudanças implementadas
 - [ ] **[FUTURO]** Verificar routers FastAPI (`backend/src/api/`) para expor novos parâmetros nos endpoints HTTP (`day_of_week`, `season`, `weather`, `manual_gamma`)
 - [ ] **[FUTURO]** Implementação dos Docs 04 e 00 — Pipeline Richards, ruído hardware, persistência GeoPackage
+- [x] **[CONCLUIDO - 20/Nov/2026]** **FIX_DOC01B_DOC02_MELHORIAS**: 
+  - Fix 1: Leitura dinamica YAML para SEASON_FACTORS e WEATHER_FACTORS em macro_flow.py
+  - Fix 2: Carnaval Preset com contrato explicito (gamma 2.50, gate cap 120, curfew 04h00, metadata na resposta)
+  - Fix 2.2: agenda_eventos.json - festa_santa_barbara mag 200, Sao Joao 3 palcos, cortejo itinerante Carnaval
+  - Fix 2.3: distancias reais em calculate_itinerant_pulses() via distance_matrix opcional
+  - Suite completa: **120 testes passando, 0 falhas, 1 warning** OK
+- [ ] **[PROXIMO]** Commit e push para origin/main com as mudancas implementadas
+- [ ] **[FUTURO]** Verificar routers FastAPI para expor novos parametros nos endpoints HTTP
+- [ ] **[FUTURO]** Implementacao dos Docs 04 e 00 - Pipeline Richards, ruido hardware, persistencia GeoPackage

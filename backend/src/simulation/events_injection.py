@@ -125,6 +125,44 @@ def apply_collective_saturation_damping(
     return result
 
 
+# -----------------------------------------------------------------------------
+# Contrato Operacional do Modo Carnaval (Doc 02, Seção 2.3)
+# -----------------------------------------------------------------------------
+CARNAVAL_PRESET_CONTRACT: Dict[str, Any] = {
+    "name": "Aplicar Evento Carnaval",
+    "gamma_seasonality": 2.50,               # Multiplicador sazonal calibrado para megacomemoração (Doc 02)
+    "damping_factor": 1.20,                  # Amortecimento coletivo ativo de Fruin / Helbing / Weidmann
+    "gate_inflow_cap": 120.0,                # Teto/limitador de vazão de entrada nos portões externos (portais de revista da PMBA)
+    "curfew_hours": 4.0,                     # Janela e ápice estendidos para a madrugada (até as 04h00)
+    "peak_window": [20.0, 4.0],              # Janela ativa contínua da folia (20h00 às 04h00)
+    "pmba_security_checkpoints": True,       # Simulação de portais de segurança e revista com controle de escoamento
+    "description": "Preset Carnaval: Blindagem de Saturação, Amortecimento Fruin/Helbing, Portais de Revista PMBA e Madrugada Ativa (até 04h00).",
+}
+
+
+def get_carnaval_preset_contract() -> Dict[str, Any]:
+    """Retorna o contrato explícito de parâmetros e calibrações para o modo Carnaval (Doc 02)."""
+    return dict(CARNAVAL_PRESET_CONTRACT)
+
+
+def apply_carnaval_gate_inflow_limit(
+    inflow_vector: Union[np.ndarray, Sequence[float]],
+    gate_cap: float = 120.0,
+) -> np.ndarray:
+    """
+    Aplica o teto de vazão de entrada nos portões externos simulando os portais de revista da PMBA (Doc 02).
+    
+    Args:
+        inflow_vector: Vetor de ingressos (Delta_N ou N_rotina) nos portões.
+        gate_cap: Teto máximo de vazão de pedestres por portão no ciclo.
+        
+    Returns:
+        np.ndarray: Ingressos limitados pela capacidade física dos portais de segurança.
+    """
+    arr = np.asarray(inflow_vector, dtype=np.float64)
+    return np.clip(arr, 0.0, gate_cap)
+
+
 def calculate_itinerant_pulses(
     current_time_hours: float,
     rule: EventRule,
@@ -132,6 +170,7 @@ def calculate_itinerant_pulses(
     min_ratio: float = 0.30,
     max_ratio: float = 0.95,
     distance_per_step_m: float = 100.0,
+    distance_matrix: Optional[np.ndarray] = None,
 ) -> List[Tuple[int, float, float, float]]:
     """
     Calcula os pulsos Gaussianos defasados no tempo para cortejos itinerantes em movimento (Doc 02).
@@ -139,6 +178,15 @@ def calculate_itinerant_pulses(
     Fórmula:
       tau_n_k = tau_inicio + sum_{i=1}^{k-1} distancia(n_i, n_{i+1}) / v_marcha
       v_marcha ~ 2.0 km/h (33.3 m/min = 2000.0 m/h)
+
+    Args:
+        current_time_hours: Horário contínuo t em horas.
+        rule: Regra do evento itinerante com waypoints e march_velocity_kmh.
+        node_capacities: Vetor de capacidades dos nós da rede.
+        min_ratio: Piso de calibração de magnitude (0.30).
+        max_ratio: Teto de calibração de magnitude (0.95).
+        distance_per_step_m: Distância fallback entre waypoints se distance_matrix for omitida (100.0 m).
+        distance_matrix: Matriz opcional de distâncias reais do grafo D[i, j] em metros.
 
     Returns:
         List[Tuple[int, float, float, float]]: (node_index, pulse_value, calibrated_A, tau_node).
@@ -153,7 +201,14 @@ def calculate_itinerant_pulses(
 
     for k, node_j in enumerate(waypoints):
         if k > 0:
-            accum_dist_m += distance_per_step_m
+            step_dist = distance_per_step_m
+            if distance_matrix is not None:
+                prev_node = waypoints[k - 1]
+                try:
+                    step_dist = float(distance_matrix[prev_node][node_j])
+                except (IndexError, TypeError, KeyError):
+                    step_dist = distance_per_step_m
+            accum_dist_m += step_dist
         tau_k = rule.peak_hour + (accum_dist_m / v_marcha_mh)
 
         cap_j = node_capacities[node_j] if 0 <= node_j < len(node_capacities) else 150
@@ -254,6 +309,7 @@ class EventsInjectionSimulator:
         day_of_week: Optional[int] = None,
         node_capacities: Optional[List[int]] = None,
         events_registry: Optional[List[EventRule]] = None,
+        distance_matrix: Optional[np.ndarray] = None,
         seed: Optional[int] = None,
     ) -> EventsInjectionResponse:
         """
@@ -264,10 +320,11 @@ class EventsInjectionSimulator:
             day_of_week (int, opcional): Dia da semana 0..6.
             node_capacities (List[int], opcional): Vetor de capacidade N_j_max.
             events_registry (List[EventRule], opcional): Lista customizada de eventos.
+            distance_matrix (np.ndarray, opcional): Matriz de distâncias reais entre nós em metros.
             seed (int, opcional): Semente aleatória para reprodutibilidade no Modo 3.
 
         Returns:
-            EventsInjectionResponse: Payload contendo vetor E(t), nó a nó, e eventos ativos.
+            EventsInjectionResponse: Payload contendo vetor E(t), nó a nó, eventos ativos e metadados.
         """
         now = datetime.now()
         if current_time_hours is None:
@@ -311,6 +368,7 @@ class EventsInjectionSimulator:
                         node_capacities=caps,
                         min_ratio=self.config.min_capacity_ratio,
                         max_ratio=self.config.max_capacity_ratio,
+                        distance_matrix=distance_matrix,
                     )
                     for target_j, pulse, cal_A, tau_k in it_pulses:
                         if 0 <= target_j < J:
@@ -380,6 +438,7 @@ class EventsInjectionSimulator:
                         node_capacities=caps,
                         min_ratio=self.config.min_capacity_ratio,
                         max_ratio=self.config.max_capacity_ratio,
+                        distance_matrix=distance_matrix,
                     )
                     for target_j, pulse, cal_A, tau_k in it_pulses:
                         if 0 <= target_j < J:
@@ -515,8 +574,11 @@ class EventsInjectionSimulator:
         # ======================================================================
         # Blindagem de Saturação Física e Amortecimento Coletivo (Fruin / Helbing / Weidmann)
         # ======================================================================
-        if self.config.enable_collective_damping or self.config.apply_carnaval_preset:
-            dfactor = 1.2 if self.config.apply_carnaval_preset else self.config.damping_factor
+        carnaval_applied = bool(self.config.apply_carnaval_preset)
+        carnaval_meta = get_carnaval_preset_contract() if carnaval_applied else None
+
+        if self.config.enable_collective_damping or carnaval_applied:
+            dfactor = 1.2 if carnaval_applied else self.config.damping_factor
             vector_E = apply_collective_saturation_damping(vector_E, caps, damping_factor=dfactor)
 
         # Prepara bônus detalhado nó a nó
@@ -538,6 +600,8 @@ class EventsInjectionSimulator:
             vector_E_eventos=[float(val) for val in vector_E],
             node_bonuses=node_bonuses,
             active_events=active_events_list,
+            carnaval_preset_applied=carnaval_applied,
+            carnaval_metadata=carnaval_meta,
         )
 
 
@@ -549,6 +613,8 @@ def calculate_events_injection(
     enable_mode1: bool = True,
     enable_mode2: bool = True,
     enable_mode3: bool = True,
+    apply_carnaval_preset: bool = False,
+    distance_matrix: Optional[np.ndarray] = None,
     seed: Optional[int] = None,
 ) -> np.ndarray:
     """
@@ -562,6 +628,8 @@ def calculate_events_injection(
         enable_mode1 (bool): Ativar Calendário Cultural Fixo.
         enable_mode2 (bool): Ativar Agenda de Eventos Pontuais.
         enable_mode3 (bool): Ativar Monte Carlo Estocástico.
+        apply_carnaval_preset (bool): Ativar Preset com Blindagem e limites de Carnaval.
+        distance_matrix (np.ndarray, opcional): Matriz de distâncias reais do grafo.
         seed (int, opcional): Semente aleatória.
 
     Returns:
@@ -571,6 +639,7 @@ def calculate_events_injection(
         enable_mode1=enable_mode1,
         enable_mode2=enable_mode2,
         enable_mode3=enable_mode3,
+        apply_carnaval_preset=apply_carnaval_preset,
     )
     sim = EventsInjectionSimulator(config=cfg)
     resp = sim.evaluate(
@@ -578,6 +647,7 @@ def calculate_events_injection(
         day_of_week=day_of_week,
         node_capacities=node_capacities,
         events_registry=events_registry,
+        distance_matrix=distance_matrix,
         seed=seed,
     )
     return np.array(resp.vector_E_eventos, dtype=np.float64)

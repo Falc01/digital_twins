@@ -595,6 +595,58 @@ class TestMacroFlowSubsystem(unittest.TestCase):
         res = calculate_macro_flow(current_time_hours=16.5, manual_gamma=2.15)
         self.assertEqual(res.gamma_seasonality, 2.15)
 
+    def test_dynamic_yaml_season_and_weather_factors(self):
+        """Valida que editar o YAML de configuração reflete diretamente no cálculo de gamma_seasonality (Fix Doc 01-B)."""
+        import tempfile
+        import yaml
+        from src.simulation.macro_flow import calculate_gamma_seasonality, load_season_weather_factors
+
+        custom_config = {
+            "simulation": {
+                "macro_flow": {
+                    "seasonality": {
+                        "SUMMER": 2.20,
+                        "WINTER": 0.50,
+                    },
+                    "weather": {
+                        "SUNNY": 1.10,
+                        "HEAVY_RAIN": 0.15,
+                    },
+                }
+            }
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+            yaml.dump(custom_config, tmp)
+            tmp_path = tmp.name
+
+        try:
+            # Testa leitura direta do helper
+            s_dict, w_dict = load_season_weather_factors(config_path=tmp_path, use_cache=False)
+            self.assertEqual(s_dict["SUMMER"], 2.20)
+            self.assertEqual(s_dict["VERAO"], 2.20)
+            self.assertEqual(s_dict["WINTER"], 0.50)
+            self.assertEqual(s_dict["INVERNO"], 0.50)
+            # Fator não sobrescrito deve manter fallback
+            self.assertEqual(s_dict["SPRING"], 1.10)
+            self.assertEqual(w_dict["HEAVY_RAIN"], 0.15)
+            self.assertEqual(w_dict["CHUVA_FORTE"], 0.15)
+
+            # Testa em calculate_gamma_seasonality
+            g_custom = calculate_gamma_seasonality(
+                season="SUMMER", weather="HEAVY_RAIN", manual_gamma=1.0, config_path=tmp_path
+            )
+            # 1.0 * 2.20 * 0.15 = 0.33
+            self.assertAlmostEqual(g_custom, 0.33, places=4)
+
+            # Comprova que em calculate_macro_flow com config_path o resultado reflete o YAML customizado
+            res_custom = calculate_macro_flow(
+                current_time_hours=16.5, season="SUMMER", weather="HEAVY_RAIN", config_path=tmp_path
+            )
+            self.assertAlmostEqual(res_custom.gamma_seasonality, 0.33, places=4)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
 
 if __name__ == "__main__":
     unittest.main()
