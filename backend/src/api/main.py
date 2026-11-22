@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -95,13 +97,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     mgr = get_table_manager()
     print(f"[backend] TableManager inicializado em: {DATA_DIR}")
     print(f"[backend] Tabelas existentes: {mgr.list_tables() or 'nenhuma'}")
-    sync_task = asyncio.create_task(start_periodic_sync())
+    sync_task = None
+    if "pytest" not in sys.modules and not os.getenv("TESTING"):
+        sync_task = asyncio.create_task(start_periodic_sync())
     yield
-    sync_task.cancel()
-    try:
-        await sync_task
-    except asyncio.CancelledError:
-        pass
+    if sync_task:
+        sync_task.cancel()
+        try:
+            await sync_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(

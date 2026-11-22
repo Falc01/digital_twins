@@ -11,7 +11,7 @@ Renderiza:
 3. Marcadores Nodais dos Portões (GATEs) e Praças (POIs) com contagens estritamente inteiras.
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
@@ -44,6 +44,7 @@ def render_cartesian_view(
     step_info: RolloutStep,
     sim: MarkovCirculationSimulator,
     step_minutes: float = 30.0,
+    day_of_week: int = 0,
 ):
     """
     Renderiza o Plano Cartesiano 2D com Heatmap Contínuo e Grafo de Fluxo.
@@ -54,17 +55,28 @@ def render_cartesian_view(
         "A mancha de calor reflete a concentração contínua da massa e a espessura das ruas reflete o fluxo de pessoas caminhando."
     )
 
-    # 1. Avalia a matriz P(t) e os fluxos instantâneos
-    p_mat, alphas = sim.evaluate_transition_matrix(
-        t_hours=step_info.time_hours,
-        step_minutes=step_minutes,
-        enable_egress=True,
-        use_inertia=True,
-    )
+    # 1. Usa a matriz P(t) e atratores exatos avaliados no passo t -> t+1
+    if step_info.transition_matrix and step_info.attraction_vector:
+        p_mat = np.asarray(step_info.transition_matrix, dtype=np.float64)
+        alphas = np.asarray(step_info.attraction_vector, dtype=np.float64)
+    else:
+        p_mat, alphas = sim.evaluate_transition_matrix(
+            t_hours=step_info.time_hours,
+            step_minutes=step_minutes,
+            enable_egress=True,
+            use_inertia=True,
+            day_of_week=day_of_week,
+            current_state_N=step_info.pre_state_N if step_info.pre_state_N else step_info.state_N,
+        )
 
-    # Associa população inteira a cada nó
+    # População total observada (para heatmap/marcadores) e massa circulante pré-passo (para arestas de rua)
     node_names = step_info.node_names
     pops = [int(round(step_info.occupancy_by_node.get(name, 0.0))) for name in node_names]
+    circ_pops = (
+        [float(v) for v in step_info.pre_state_N]
+        if len(step_info.pre_state_N) == len(node_names)
+        else [float(p) for p in pops]
+    )
     max_pop = max(pops) if max(pops) > 0 else 1
 
     # Extrai coordenadas ordenadas
@@ -133,8 +145,8 @@ def render_cartesian_view(
             u_idx = node_names.index(u_name)
             v_idx = node_names.index(v_name)
 
-            f_uv = pops[u_idx] * p_mat[u_idx, v_idx]
-            f_vu = pops[v_idx] * p_mat[v_idx, u_idx]
+            f_uv = circ_pops[u_idx] * p_mat[u_idx, v_idx]
+            f_vu = circ_pops[v_idx] * p_mat[v_idx, u_idx]
             tot_edge_flow = f_uv + f_vu
             if tot_edge_flow > flow_max:
                 flow_max = tot_edge_flow

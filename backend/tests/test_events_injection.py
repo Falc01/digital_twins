@@ -1,4 +1,4 @@
-git add ."""
+"""
 Suíte de Testes Automatizados para o Subsistema de Injeção de Eventos (Doc 02).
 
 Valida os Requisitos Funcionais (RF01 a RF05) e Não-Funcionais (RNF01 e RNF02)
@@ -22,6 +22,9 @@ from src.simulation.events_injection import (
     calculate_events_injection,
     calculate_gaussian_pulse,
     clip_event_magnitude,
+    calculate_itinerant_pulses,
+    get_carnaval_preset_contract,
+    apply_carnaval_gate_inflow_limit,
 )
 from src.simulation.schemas import (
     EventRule,
@@ -323,7 +326,7 @@ def test_post_calculate_events_endpoint():
     data = response.json()
 
     assert "vector_E_eventos" in data
-    assert len(data["vector_E_eventos"]) == 4
+    assert len(data["vector_E_eventos"]) == 5
     assert "node_bonuses" in data
     assert "active_events" in data
 
@@ -433,4 +436,231 @@ def test_carnaval_and_collective_saturation_damping_fruin_helbing():
     # E_calibrado = E / (1.0 + E / (1.5 * 200)) = 900 / (1 + 3) = 225
     assert resp_damped.vector_E_eventos[3] < 300.0, "Blindagem deve amortecer aglomeração impossível"
     assert resp_damped.vector_E_eventos[3] < resp_raw.vector_E_eventos[3]
+
+
+def test_itinerant_pulses_with_distance_matrix_proportional_delay():
+    """Valida cálculo de defasagem temporal proporcional à distância real do grafo (Fix Doc 02)."""
+    # Marcha a 2.0 km/h = 2000 m/h.
+    # Distância 0 -> 1: 200 metros => delay = 200 / 2000 = 0.10h (6 minutos)
+    # Distância 1 -> 3: 600 metros => delay = 600 / 2000 = 0.30h (18 minutos)
+    dist_matrix = np.zeros((4, 4), dtype=np.float64)
+    dist_matrix[0, 1] = 200.0
+    dist_matrix[1, 3] = 600.0
+
+    cortejo = EventRule(
+        event_id="cortejo_afoxe_real_dist",
+        sensor_index=0,
+        peak_hour=16.0,
+        duration_hours=1.0,
+        magnitude=100.0,
+        event_type="ITINERANT",
+        waypoints=[0, 1, 3],
+        march_velocity_kmh=2.0,
+    )
+    caps = [150, 120, 80, 200]
+
+    # Com matriz de distância real
+    pulses = calculate_itinerant_pulses(
+        current_time_hours=16.0,
+        rule=cortejo,
+        node_capacities=caps,
+        distance_matrix=dist_matrix,
+    )
+    assert len(pulses) >= 2
+    tau_0 = next(p[3] for p in pulses if p[0] == 0)
+    tau_1 = next(p[3] for p in pulses if p[0] == 1)
+    tau_3 = next(p[3] for p in pulses if p[0] == 3)
+
+    assert abs(tau_0 - 16.0) < 1e-5
+    assert abs(tau_1 - (16.0 + 0.10)) < 1e-4, f"tau_1 esperado 16.10, obteve {tau_1}"
+    assert abs(tau_3 - (16.0 + 0.40)) < 1e-4, f"tau_3 esperado 16.40, obteve {tau_3}"
+
+    # Sem matriz (fallback 100m por step):
+    # step 0->1: 100m => 0.05h; step 1->3: 100m => 0.05h => tau_3 = 16.10
+    pulses_fallback = calculate_itinerant_pulses(
+        current_time_hours=16.0,
+        rule=cortejo,
+        node_capacities=caps,
+        distance_matrix=None,
+    )
+    tau_fb_3 = next(p[3] for p in pulses_fallback if p[0] == 3)
+    assert abs(tau_fb_3 - (16.0 + 0.10)) < 1e-4
+
+
+def test_carnaval_preset_contract_and_gate_inflow_capping():
+    """Valida o contrato explícito do modo Carnaval e o limitador de portais PMBA (Fix Doc 02)."""
+    contract = get_carnaval_preset_contract()
+    assert contract["gamma_seasonality"] == 2.50
+    assert contract["damping_factor"] == 1.20
+    assert contract["gate_inflow_cap"] == 120.0
+    assert contract["curfew_hours"] == 4.0
+    assert contract["pmba_security_checkpoints"] is True
+
+    # Valida limitador de vazão de portais externos da PMBA
+    raw_inflows = np.array([160.0, 95.0, 210.0, 50.0])
+    capped_inflows = apply_carnaval_gate_inflow_limit(raw_inflows, gate_cap=120.0)
+    assert capped_inflows[0] == 120.0
+    assert capped_inflows[1] == 95.0
+    assert capped_inflows[2] == 120.0
+    assert capped_inflows[3] == 50.0
+
+    # Valida metadata presente na resposta do simulador com preset Carnaval ativo
+    sim = EventsInjectionSimulator(
+        config=EventsInjectionConfig(apply_carnaval_preset=True),
+        calendar_path="/dev/null",
+        agenda_path="/dev/null",
+    )
+    resp = sim.evaluate(current_time_hours=23.0, node_capacities=[150, 120, 80, 200])
+    assert resp.carnaval_preset_applied is True
+    assert resp.carnaval_metadata is not None
+    assert resp.carnaval_metadata["damping_factor"] == 1.20
+
+
+def test_agenda_eventos_json_completeness():
+    """Valida integridade do catálogo agenda_eventos.json pós-correção (Fix Doc 02)."""
+    import json
+    from src.simulation.events_injection import DEFAULT_AGENDA_PATH
+
+    assert os.path.exists(DEFAULT_AGENDA_PATH), "Arquivo agenda_eventos.json deve existir"
+    with open(DEFAULT_AGENDA_PATH, "r", encoding="utf-8") as f:
+        agenda = json.load(f)
+
+    # 1. festa_santa_barbara com magnitude 200.0
+    sb = next((e for e in agenda if e.get("event_id") == "festa_santa_barbara"), None)
+    assert sb is not None
+    assert sb.get("magnitude") == 200.0
+
+    # 2. sao_joao_pelourinho em palcos simultâneos (Terreiro, Pelourinho, Quincas)
+    sj_events = [e for e in agenda if "sao_joao" in e.get("event_id", "")]
+    assert len(sj_events) >= 3, "São João deve conter pelo menos 3 palcos simultâneos"
+    sj_sensors = {e.get("sensor_index") for e in sj_events}
+    assert len(sj_sensors) >= 2, "Palcos de São João devem impactar múltiplos nós"
+
+    # 3. Bloco/cortejo de Carnaval do tipo ITINERANT com waypoints
+    carnaval_it = next((e for e in agenda if "carnaval" in e.get("event_id", "") and e.get("event_type") == "ITINERANT"), None)
+    assert carnaval_it is not None, "Deve haver pelo menos um bloco/cortejo itinerante de Carnaval"
+    assert carnaval_it.get("waypoints") and len(carnaval_it["waypoints"]) >= 2
+
+
+def test_standalone_5_nodes_captures_node4_and_midnight_continuity():
+    """Regressão: default de 5 nós preserva sensor_index=4 e pulsos cruzam 00:00 sem queda brusca."""
+    sim = EventsInjectionSimulator(
+        config=EventsInjectionConfig(enable_mode1=True, enable_mode2=True, enable_mode3=False)
+    )
+    resp_capoeira = sim.evaluate(current_time_hours=15.5, day_of_week=0)
+    assert len(resp_capoeira.vector_E_eventos) == 5
+    assert resp_capoeira.vector_E_eventos[4] > 0.0
+
+    # Continuidade na meia-noite para evento_carnaval (peak_hour=23.5, duration_hours=2.5)
+    r_before = sim.evaluate(current_time_hours=23.9)
+    r_after = sim.evaluate(current_time_hours=0.0)
+    assert r_before.vector_E_eventos[3] > 50.0
+    assert r_after.vector_E_eventos[3] > 50.0
+
+
+def test_damping_guard_empty_mode3_and_deterministic_day_of_week():
+    """Regressão (AUD-018): damping_factor<=0 falha, Mode 3 com [] não quebra e day_of_week=None é determinístico."""
+    import pytest
+    from src.simulation.events_injection import apply_collective_saturation_damping
+
+    for bad_damping in (0.0, -1.0):
+        with pytest.raises(ValueError):
+            apply_collective_saturation_damping(
+                vector_E=np.array([50.0, 50.0]),
+                node_capacities=[100, 100],
+                damping_factor=bad_damping,
+            )
+
+    sim_empty = EventsInjectionSimulator(
+        config=EventsInjectionConfig(enable_mode1=False, enable_mode2=False, enable_mode3=True, monte_carlo_prob=1.0)
+    )
+    resp_empty = sim_empty.evaluate(current_time_hours=16.0, node_capacities=[])
+    assert len(resp_empty.vector_E_eventos) == 0
+
+    sim_det = EventsInjectionSimulator(
+        config=EventsInjectionConfig(enable_mode1=True, enable_mode2=True, enable_mode3=False)
+    )
+    r_none = sim_det.evaluate(current_time_hours=20.0, day_of_week=None)
+    r_zero = sim_det.evaluate(current_time_hours=20.0, day_of_week=0)
+    assert np.allclose(r_none.vector_E_eventos, r_zero.vector_E_eventos, atol=1e-9)
+
+
+def test_events_nan_negative_waypoints_capacities_and_carnaval_config():
+    """Regressão (AUD-026/AUD-028): NaN, waypoints negativos, capacidades negativas e Carnaval configurável."""
+    from pydantic import ValidationError
+    from src.simulation.events_injection import apply_collective_saturation_damping
+
+    with pytest.raises(ValueError):
+        calculate_gaussian_pulse(float("nan"), 20.0, 1.5, 100.0)
+    with pytest.raises(ValueError):
+        apply_collective_saturation_damping(np.array([50.0]), [100], damping_factor=float("nan"))
+
+    with pytest.raises(ValidationError):
+        EventRule(
+            event_id="bad_itinerant",
+            peak_hour=18.0,
+            duration_hours=1.5,
+            magnitude=100.0,
+            event_type="ITINERANT",
+            waypoints=[-1, 0],
+        )
+
+    rule_bypass = EventRule.model_construct(
+        event_id="bad_direct",
+        sensor_index=0,
+        peak_hour=18.0,
+        duration_hours=1.5,
+        magnitude=100.0,
+        mode="ABSOLUTE",
+        capacity_ratio=None,
+        event_type="ITINERANT",
+        waypoints=[-1, 0],
+        march_velocity_kmh=2.0,
+    )
+    with pytest.raises(ValueError):
+        calculate_itinerant_pulses(18.0, rule_bypass, [150, 120, 80, 250, 200])
+
+    with pytest.raises(ValidationError):
+        EventsInjectionRequest(node_capacities=[-10, 100, 100, 100, 100])
+
+    custom_cfg = EventsInjectionConfig(
+        apply_carnaval_preset=True,
+        damping_factor=1.35,
+        carnaval_gamma_multiplier=2.80,
+        carnaval_gate_inflow_cap=150.0,
+        carnaval_curfew_hours=5.0,
+    )
+    sim_custom = EventsInjectionSimulator(
+        config=custom_cfg,
+        calendar_path="/dev/null",
+        agenda_path="/dev/null",
+    )
+    resp_custom = sim_custom.evaluate(current_time_hours=23.0, node_capacities=[150, 120, 80, 250, 200])
+    assert resp_custom.carnaval_metadata["damping_factor"] == 1.35
+    assert resp_custom.carnaval_metadata["gamma_seasonality"] == 2.80
+    assert resp_custom.carnaval_metadata["gate_inflow_cap"] == 150.0
+    assert resp_custom.carnaval_metadata["curfew_hours"] == 5.0
+
+
+def test_carnaval_gate_cap_and_itinerant_distance_guards():
+    """Regressão (AUD-031): gate_cap e distâncias de cortejo não podem ser negativos ou não-finitos."""
+    with pytest.raises(ValueError):
+        apply_carnaval_gate_inflow_limit([100.0, 50.0], gate_cap=-10.0)
+    with pytest.raises(ValueError):
+        apply_carnaval_gate_inflow_limit([100.0, 50.0], gate_cap=float("nan"))
+
+    itinerant_rule = EventRule(
+        event_id="cortejo_neg_dist",
+        name="Cortejo Negativo",
+        event_type="ITINERANT",
+        mode="MODE_2",
+        peak_hour=16.0,
+        duration_hours=1.5,
+        magnitude=100.0,
+        waypoints=[0, 1],
+    )
+    bad_dist = np.array([[0.0, -500.0], [500.0, 0.0]])
+    with pytest.raises(ValueError):
+        calculate_itinerant_pulses(16.0, itinerant_rule, [150, 120], distance_matrix=bad_dist)
+
 

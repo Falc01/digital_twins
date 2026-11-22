@@ -20,7 +20,10 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 
-dependencies = []
+dependencies = [
+  "numpy>=1.26.0",
+  "pyyaml>=6.0.1",
+]
 
 [project.optional-dependencies]
 web = [
@@ -34,11 +37,14 @@ api = [
   "fastapi>=0.110.0",
   "uvicorn[standard]>=0.29.0",
   "python-multipart>=0.0.9",
+  "pydantic>=2.0",
+  "openpyxl>=3.1.0",
 ]
 dev = [
   "pytest>=8.0",
   "ruff>=0.4",
   "pre-commit>=3.7",
+  "httpx>=0.27.0",
 ]
 
 [project.urls]

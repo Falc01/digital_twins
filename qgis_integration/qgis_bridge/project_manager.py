@@ -1,6 +1,5 @@
 import os
 from qgis.core import QgsProject, QgsRasterLayer, QgsCoordinateReferenceSystem
-from qgis.utils import iface
 
 
 def _add_basemap(basemap_path: str, crs_str: str) -> None:

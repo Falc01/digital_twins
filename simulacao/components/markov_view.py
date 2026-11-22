@@ -2,7 +2,7 @@
 Módulo de Visualização Interativa da Matriz de Transição de Markov (Doc 03).
 """
 
-from typing import List
+from typing import Any, List, Optional
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
@@ -10,19 +10,33 @@ import streamlit as st
 from src.simulation.markov_circulation import MarkovCirculationSimulator
 
 
-def render_markov_view(sim: MarkovCirculationSimulator, t_hours: float, step_minutes: float = 30.0):
+def render_markov_view(
+    sim: MarkovCirculationSimulator,
+    t_hours: float,
+    step_minutes: float = 30.0,
+    current_state_N: Optional[List[float]] = None,
+    step_info: Optional[Any] = None,
+    day_of_week: int = 0,
+):
     """
     Renderiza o Heatmap da Matriz Estocástica P(t) com coluna explícita de Saída (Egress) e Atratividades alpha_j(t).
     """
     st.subheader(f"🔄 Matriz de Transição de Markov P(t) às {int(t_hours):02d}:{int((t_hours % 1)*60):02d}")
     st.caption("A matriz P(t) rege as probabilidades estocásticas de caminhada dos pedestres entre cada rua e praça do Pelourinho.")
 
-    p_mat, alphas = sim.evaluate_transition_matrix(
-        t_hours=t_hours,
-        step_minutes=step_minutes,
-        enable_egress=True,
-        use_inertia=True,
-    )
+    if step_info is not None and getattr(step_info, "transition_matrix", None):
+        p_mat = np.asarray(step_info.transition_matrix, dtype=np.float64)
+        alphas = np.asarray(step_info.attraction_vector, dtype=np.float64)
+    else:
+        pre_state = getattr(step_info, "pre_state_N", None) if step_info is not None else None
+        p_mat, alphas = sim.evaluate_transition_matrix(
+            t_hours=t_hours,
+            step_minutes=step_minutes,
+            enable_egress=True,
+            use_inertia=True,
+            day_of_week=day_of_week,
+            current_state_N=pre_state if pre_state else current_state_N,
+        )
 
     labels = [
         name.replace("Elevador Lacerda", "Elevador")

@@ -515,3 +515,125 @@ def test_day_of_week_forwarded_in_wrapper_and_api():
     mat_res = client.get("/api/v1/simulation/markov/matrix?time_hours=10.5&day_of_week=6")
     assert mat_res.status_code == 200
     assert mat_res.json()["attraction_alphas"][4] == res_sun.attraction_vector[4]
+
+
+def test_compute_markov_matrix_isolated_zero_row_self_loop():
+    """Garante invariante estocástico (linha == 1.0) para nó isolado sem self-loop na adjacência."""
+    dist_mat = np.array([
+        [0.0, 100.0],
+        [100.0, 0.0],
+    ])
+    adj = np.array([
+        [0.0, 0.0],
+        [1.0, 1.0],
+    ])
+    p_mat = compute_markov_matrix(
+        dist_matrix=dist_mat,
+        alpha_vector=[1.0, 1.0],
+        adjacency_matrix=adj,
+        use_inertia=False,
+    )
+    assert pytest.approx(float(np.sum(p_mat[0, :])), abs=1e-12) == 1.0
+    assert pytest.approx(float(p_mat[0, 0]), abs=1e-12) == 1.0
+    assert pytest.approx(float(np.sum(p_mat[1, :])), abs=1e-12) == 1.0
+
+
+def test_markov_domain_guards_and_negative_state_rejection():
+    """Regressão (AUD-027/AUD-028): valida dimensão, NaN, egress_rates e rejeita estado negativo com 422."""
+    with pytest.raises(ValueError):
+        compute_markov_matrix(np.array([0.0, 1.0]), [1.0, 1.0])
+    with pytest.raises(ValueError):
+        compute_markov_matrix(np.zeros((2, 2)), [float("nan"), 1.0])
+    with pytest.raises(ValueError):
+        compute_markov_matrix(np.zeros((2, 2)), [1.0, 1.0], lambda_decay=float("inf"))
+    with pytest.raises(ValueError):
+        compute_markov_matrix(np.zeros((2, 2)), [1.0, 1.0], retention_bias=0.0)
+    with pytest.raises(ValueError):
+        compute_markov_matrix(np.zeros((2, 2)), [1.0, 1.0], egress_rates=[0.1, 1.5])
+    with pytest.raises(ValueError):
+        compute_markov_matrix(np.zeros((2, 2)), [1.0, 1.0], egress_rates=[0.1])
+
+    bad_res = client.post(
+        "/api/v1/simulation/markov/propagate",
+        json={"current_state_N": [-10.0, 50.0, 50.0, 50.0, 50.0], "current_time_hours": 16.5},
+    )
+    assert bad_res.status_code == 422
+
+
+def test_markov_day_of_week_cascade_and_direct_domain_guards(monkeypatch):
+    """Regressão (AUD-030/AUD-032): fallback Doc 01 honra day_of_week, matriz herda relógio e guardas 1D/step."""
+    from datetime import datetime as real_datetime
+    from src.simulation.markov_circulation import MarkovCirculationSimulator
+
+    sim = MarkovCirculationSimulator()
+    res_sat = sim.propagate(t_hours=21.5, day_of_week=5)
+    res_mon = sim.propagate(t_hours=21.5, day_of_week=0)
+    assert res_sat.total_initial_pedestrians > 380.0
+    assert res_mon.total_initial_pedestrians < 60.0
+
+    # step_minutes<=0 deve falhar mesmo com use_inertia=False; shapes 2D/NaN devem falhar
+    with pytest.raises(ValueError):
+        sim.propagate(
+            current_state_N=[10, 10, 10, 10, 10],
+            t_hours=16.5,
+            step_minutes=-5.0,
+            use_inertia=False,
+            include_raw_flow=False,
+        )
+    with pytest.raises(ValueError):
+        compute_markov_matrix(
+            np.zeros((2, 2)),
+            [1.0, 1.0],
+            current_state_N=[[200.0, 200.0]],
+            node_capacities=[100.0, 100.0],
+        )
+    with pytest.raises(ValueError):
+        compute_markov_matrix(
+            np.zeros((2, 2)),
+            [1.0, 1.0],
+            current_state_N=[200.0, 200.0],
+            node_capacities=[float("nan"), 100.0],
+        )
+
+    class _FakeSundayClock:
+        @classmethod
+        def now(cls):
+            return real_datetime(2026, 11, 22, 10, 30, 0)  # Domingo (weekday == 6)
+
+    monkeypatch.setattr("src.simulation.markov_circulation.datetime", _FakeSundayClock)
+    _, alphas_clock = sim.evaluate_transition_matrix()
+    _, alphas_explicit_sun = sim.evaluate_transition_matrix(t_hours=10.5, day_of_week=6)
+    assert np.allclose(alphas_clock, alphas_explicit_sun)
+
+
+def test_markov_direct_flow_vector_guards():
+    """Regressão (AUD-035): propagate_flow e propagate(include_raw_flow=True) rejeitam NaN/Inf e vetores não-1D."""
+    from src.simulation.markov_circulation import MarkovCirculationSimulator, propagate_flow
+
+    with pytest.raises(ValueError):
+        propagate_flow([float("nan"), 1.0], np.eye(2))
+    with pytest.raises(ValueError):
+        propagate_flow([1.0, 1.0], np.array([[1.0, float("inf")], [0.0, 1.0]]))
+
+    sim = MarkovCirculationSimulator()
+    with pytest.raises(ValueError):
+        sim.propagate(
+            current_state_N=[10.0] * 5,
+            t_hours=12.0,
+            include_raw_flow=True,
+            delta_N_rotina=[[1.0] * 5],
+        )
+    with pytest.raises(ValueError):
+        sim.propagate(
+            current_state_N=[10.0] * 5,
+            t_hours=12.0,
+            include_raw_flow=True,
+            delta_N_rotina=[float("nan"), 0.0, 0.0, 0.0, 0.0],
+        )
+    with pytest.raises(ValueError):
+        sim.propagate(
+            current_state_N=[10.0] * 5,
+            t_hours=12.0,
+            include_raw_flow=True,
+            vector_E_eventos=[[0.0] * 5],
+        )

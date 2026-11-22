@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import pickle
-from ..data._core import DynTable, DynType
+from ..data._core import DynTable, DynType, validate_table_name
 
 
 class TableNotFoundError(Exception):
@@ -83,6 +83,7 @@ class TableManager:
         return [self.info(n) for n in self.list_tables()]
 
     def _path(self, name: str) -> str:
+        validate_table_name(name, self.folder)
         return os.path.join(self.folder, f"{name}{self._EXT}")
 
     def __repr__(self) -> str:

@@ -80,6 +80,15 @@ def setup_qgis_server_project(
             else:
                 logger.info("Basemap já registrado no projeto.")
 
+        # ── 1b. Grade Campus opcional (se grade_campus.gpkg existir) ─────────
+        grid_gpkg = os.path.join(os.path.dirname(gpkg_path), "grade_campus.gpkg")
+        if os.path.exists(grid_gpkg) and not project.mapLayersByName("grade_campus"):
+            grid_layer = QgsVectorLayer(f"{grid_gpkg}|layername=grade_campus", "grade_campus", "ogr")
+            if grid_layer.isValid():
+                grid_layer.setCrs(QgsCoordinateReferenceSystem(crs_str))
+                project.addMapLayer(grid_layer)
+                logger.info("Camada vetorial 'grade_campus' registrada.")
+
         # ── 2. Registro da Camada do GeoPackage ──────────────────────────────
         uri = f"{gpkg_path}|layername={table_name}"
 

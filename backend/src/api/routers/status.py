@@ -21,7 +21,8 @@ router = APIRouter(tags=["status"])
 
 @router.get("/status", response_model=StatusResponse)
 def get_status(mgr: TableManagerDep) -> StatusResponse:
-    status_path = Path(DATA_DIR) / "status.json"
+    base_dir = Path(mgr.folder) if mgr is not None else Path(DATA_DIR)
+    status_path = base_dir / "status.json"
 
     if status_path.exists():
         try:

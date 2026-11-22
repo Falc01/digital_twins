@@ -17,7 +17,13 @@ from src.api.schemas import (
     RowsResponse, RowResponse,
 )
 from dyntable.data._core import DynRow
-from dyntable.data._types import DynType
+from dyntable.data._types import (
+    DynType,
+    DynTableError,
+    ColumnNotFoundError,
+    DuplicateColumnError,
+    ColumnNameError,
+)
 from dyntable.logic.table_manager import TableNotFoundError, TableAlreadyExistsError
 from shared.config import DATA_DIR
 
@@ -32,13 +38,16 @@ def list_tables(mgr: TableManagerDep) -> TableList:
 @router.post("/", status_code=201)
 def create_table(payload: dict = Body(...), mgr: TableManagerDep = None):
     name = payload.get("name")
-    if not name:
-        raise HTTPException(status_code=400, detail="Campo 'name' é obrigatório")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Campo 'name' deve ser uma string não vazia")
+    clean_name = name.strip()
     try:
-        mgr.create(name)
+        mgr.create(clean_name)
     except TableAlreadyExistsError:
-        raise HTTPException(status_code=409, detail=f"Tabela '{name}' já existe")
-    return {"table": name}
+        raise HTTPException(status_code=409, detail=f"Tabela '{clean_name}' já existe")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"table": clean_name}
 
 
 @router.delete("/{name}", status_code=204)
@@ -50,11 +59,17 @@ def delete_table(name: str, mgr: TableManagerDep = None):
             Path(Path(mgr.folder) / f"{name}{ext}").unlink(missing_ok=True)
     except TableNotFoundError:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/{name}", response_model=TableInfo)
 def get_table(name: str, mgr: TableManagerDep) -> TableInfo:
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
 
     t = mgr.get(name)
@@ -77,7 +92,11 @@ def get_rows(
     offset: int = Query(0, ge=0),
     mgr: TableManagerDep = None,
 ) -> RowsResponse:
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
 
     t = mgr.get(name)
@@ -117,21 +136,52 @@ def _sync_exports(table, folder: str) -> None:
 
 @router.post("/{name}/columns", status_code=201)
 def add_column(name: str, payload: dict = Body(...), mgr: TableManagerDep = None):
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
+    col_name = payload.get("name")
+    col_type = payload.get("type")
+    if (
+        not isinstance(col_name, str)
+        or not isinstance(col_type, str)
+        or not col_name.strip()
+        or not col_type.strip()
+    ):
+        raise HTTPException(status_code=400, detail="Campos 'name' e 'type' devem ser strings não vazias")
+    try:
+        dtype = DynType[col_type]
+    except (KeyError, TypeError):
+        raise HTTPException(status_code=400, detail=f"Tipo inválido: '{col_type}'")
     table = mgr.get(name)
-    table.add_column(payload["name"], DynType[payload["type"]], payload.get("nullable", True))
+    try:
+        table.add_column(col_name, dtype, payload.get("nullable", True))
+    except DuplicateColumnError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except (ColumnNameError, DynTableError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
     mgr.save(table)
     _sync_exports(table, mgr.folder)
-    return {"column": payload["name"]}
+    return {"column": col_name}
 
 
 @router.delete("/{name}/columns/{column_name}", status_code=204)
 def remove_column(name: str, column_name: str, mgr: TableManagerDep = None):
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
     table = mgr.get(name)
-    table.remove_column(column_name)
+    try:
+        table.remove_column(column_name)
+    except ColumnNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except DynTableError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     mgr.save(table)
     _sync_exports(table, mgr.folder)
 
@@ -143,13 +193,24 @@ def rename_column(
     payload: dict = Body(...),
     mgr: TableManagerDep = None,
 ):
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
     new_name = payload.get("name")
-    if not new_name:
-        raise HTTPException(status_code=400, detail="Campo 'name' é obrigatório")
+    if not isinstance(new_name, str) or not new_name.strip():
+        raise HTTPException(status_code=400, detail="Campo 'name' deve ser uma string não vazia")
     table = mgr.get(name)
-    table.rename_column(column_name, new_name)
+    try:
+        table.rename_column(column_name, new_name)
+    except ColumnNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except DuplicateColumnError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except (ColumnNameError, DynTableError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
     mgr.save(table)
     _sync_exports(table, mgr.folder)
     return {"column": new_name}
@@ -162,13 +223,24 @@ def rename_column_post(
     payload: dict = Body(...),
     mgr: TableManagerDep = None,
 ):
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
-    new_name = payload.get("new_name") or payload.get("name")
-    if not new_name:
-        raise HTTPException(status_code=400, detail="Campo 'new_name' é obrigatório")
+    new_name = payload.get("new_name") if "new_name" in payload else payload.get("name")
+    if not isinstance(new_name, str) or not new_name.strip():
+        raise HTTPException(status_code=400, detail="Campo 'new_name' deve ser uma string não vazia")
     table = mgr.get(name)
-    table.rename_column(column_name, new_name)
+    try:
+        table.rename_column(column_name, new_name)
+    except ColumnNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except DuplicateColumnError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except (ColumnNameError, DynTableError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
     mgr.save(table)
     _sync_exports(table, mgr.folder)
     return {"column": new_name}
@@ -176,14 +248,18 @@ def rename_column_post(
 
 @router.post("/{name}/active")
 def activate_table(name: str, mgr: TableManagerDep = None):
-    if not mgr.exists(name):
+    try:
+        exists = mgr.exists(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Tabela '{name}' não encontrada")
     
     table = mgr.get(name)
     
     import json
     from datetime import datetime
-    status_path = Path(DATA_DIR) / "status.json"
+    status_path = Path(mgr.folder) / "status.json"
     data = {
         "ultima_atualizacao": datetime.now().isoformat(timespec="seconds"),
         "status": "sucesso",

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import sqlite3
 import sys
 import unittest
 
-# Adiciona o diretório qgis_integration e qgis_bridge ao path para importar gpkg_sync
+# Adiciona o diretório qgis_integration e backend ao path, carregando gpkg_sync de forma isolada
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _QGIS_INTEGRATION = os.path.abspath(os.path.join(_HERE, ".."))
 _WORKSPACE = os.path.abspath(os.path.join(_QGIS_INTEGRATION, ".."))
@@ -19,7 +20,12 @@ if _BACKEND_SRC not in sys.path:
 if _QGIS_INTEGRATION not in sys.path:
     sys.path.insert(0, _QGIS_INTEGRATION)
 
-from qgis_bridge.gpkg_sync import sync_table_to_gpkg
+_GPKG_SYNC_PATH = os.path.join(_QGIS_INTEGRATION, "qgis_bridge", "gpkg_sync.py")
+_spec = importlib.util.spec_from_file_location("qgis_integration_gpkg_sync", _GPKG_SYNC_PATH)
+_gpkg_sync_mod = importlib.util.module_from_spec(_spec)
+assert _spec and _spec.loader
+_spec.loader.exec_module(_gpkg_sync_mod)
+sync_table_to_gpkg = _gpkg_sync_mod.sync_table_to_gpkg
 
 
 # Mock classes do dyntable para teste isolado
@@ -149,9 +155,73 @@ class TestGeoPackageSync(unittest.TestCase):
             self.assertAlmostEqual(bbox[1], -12.9722)
             self.assertAlmostEqual(bbox[2], -38.5108)
             self.assertAlmostEqual(bbox[3], -12.9711)
-            
+
+            srs_ids = {r[0] for r in cursor.execute("SELECT srs_id FROM gpkg_spatial_ref_sys").fetchall()}
+            self.assertTrue({-1, 0, 4326}.issubset(srs_ids))
+
         finally:
             conn.close()
+
+    def test_comma_decimal_coords_custom_srid_and_enable_wfs_styles(self):
+        import tempfile
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        t_pt = MockDynTable("pt_coords")
+        t_pt.add_column("latitude", 2)
+        t_pt.add_column("longitude", 2)
+        t_pt.add_row(1, "2026-11-21T12:00:00Z", latitude="-12,971", longitude="-38,510")
+
+        path = sync_table_to_gpkg(t_pt, self.test_dir, srid=31984)
+        conn = sqlite3.connect(path)
+        try:
+            srs_ids = {r[0] for r in conn.execute("SELECT srs_id FROM gpkg_spatial_ref_sys").fetchall()}
+            self.assertIn(31984, srs_ids)
+            geom = conn.execute('SELECT geom FROM "pt_coords" WHERE id=1').fetchone()[0]
+            self.assertIsNotNone(geom)
+        finally:
+            conn.close()
+            for suffix in ("", "-wal", "-shm"):
+                p = f"{path}{suffix}"
+                if os.path.exists(p):
+                    os.remove(p)
+
+        # Verifica compatibilidade limpa de qgis_integration/qgis_bridge/exporter.py
+        exporter_path = os.path.join(_QGIS_INTEGRATION, "qgis_bridge", "exporter.py")
+        exp_spec = importlib.util.spec_from_file_location("qgis_integration_exporter_shim", exporter_path)
+        exp_mod = importlib.util.module_from_spec(exp_spec)
+        assert exp_spec and exp_spec.loader
+        sys.modules[exp_spec.name] = exp_mod
+        exp_spec.loader.exec_module(exp_mod)
+        self.assertTrue(callable(exp_mod.save_to_gpkg))
+
+        # Verifica enable_wfs preservando styles.db arbitrário atomicamente
+        wfs_path = os.path.join(_QGIS_INTEGRATION, "qgis_bridge", "enable_wfs.py")
+        wfs_spec = importlib.util.spec_from_file_location("qgis_integration_enable_wfs", wfs_path)
+        wfs_mod = importlib.util.module_from_spec(wfs_spec)
+        assert wfs_spec and wfs_spec.loader
+        sys.modules[wfs_spec.name] = wfs_mod
+        wfs_spec.loader.exec_module(wfs_mod)
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            qgz_file = os.path.join(tmpd, "projeto_iot.qgz")
+            qgs_xml = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<qgis><projectlayers>'
+                '<maplayer type="vector"><id>lyr_1</id><layername>sensores</layername></maplayer>'
+                '</projectlayers><properties/></qgis>'
+            )
+            with zipfile.ZipFile(qgz_file, "w") as z:
+                z.writestr("projeto_iot.qgs", qgs_xml)
+                z.writestr("custom99_styles.db", b"sqlite-style-bytes")
+
+            self.assertTrue(wfs_mod.enable_wfs_for_project(qgz_file))
+            with zipfile.ZipFile(qgz_file, "r") as z:
+                names = set(z.namelist())
+                self.assertIn("custom99_styles.db", names)
+                root = ET.fromstring(z.read("projeto_iot.qgs"))
+                wfs_vals = [v.text for v in root.findall(".//properties/WFSLayers/value")]
+                self.assertEqual(wfs_vals, ["lyr_1"])
 
 
 if __name__ == "__main__":

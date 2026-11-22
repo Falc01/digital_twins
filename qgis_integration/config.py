@@ -8,10 +8,11 @@ Edite aqui para ajustar caminhos, limites e comportamento QGIS/exportador.
 import os
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_WORKSPACE = os.path.abspath(os.path.join(_HERE, ".."))
 
 # ── Dados ────────────────────────────────────────────────────────────────────
 
-PASTA_DADOS:    str        = "dados"
+PASTA_DADOS:    str        = os.path.join(_WORKSPACE, "infra", "dados")
 TABELA_PADRAO:  str | None = None       # None = sem padrão (usa primeira encontrada)
 
 MAX_TABELAS:           int | None = None
@@ -25,8 +26,8 @@ MAX_LINHAS_POR_TABELA: int | None = None
 # Exemplo Linux:   "/usr/bin/qgis"
 QGIS_EXE_PATH: str | None = None
 
-QGIS_PROJECT_PATH: str = os.path.join(_HERE, "dados", "projeto_iot.qgz")
-QGIS_BASEMAP_PATH: str = os.path.join(_HERE, "dados", "basemap.tif")
+QGIS_PROJECT_PATH: str = os.path.join(PASTA_DADOS, "projeto_iot.qgz")
+QGIS_BASEMAP_PATH: str = os.path.join(PASTA_DADOS, "pelourinho_recortado.tif")
 
 # Colunas que o exportador vai procurar para lat/lon (hint — não obrigatório).
 # O exporter detecta automaticamente variações comuns (lat, latitude, y, etc.)
@@ -40,8 +41,11 @@ QGIS_DEBOUNCE_MS: int = 400             # ms de espera antes de recarregar
 
 # ── Exportador ───────────────────────────────────────────────────────────────
 
-# Gerar GeoJSON além do CSV (recomendado: True — o QGIS lê melhor)
-EXPORT_GEOJSON: bool = True
+# GeoPackage (.gpkg) é o formato canônico consumido pelo QGIS Server
+EXPORT_GPKG: bool = True
+
+# Legado GeoJSON desabilitado por padrão (substituído por .gpkg)
+EXPORT_GEOJSON: bool = False
 
 # Gerar CSV (mantido para compatibilidade e ferramentas externas)
 EXPORT_CSV: bool = True

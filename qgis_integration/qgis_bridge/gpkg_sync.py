@@ -124,14 +124,28 @@ def bootstrap_gpkg_metadata(conn: sqlite3.Connection, srid: int = 4326) -> None:
         );
     """)
 
-    # Garante a inserção do CRS WGS 84 (EPSG:4326) se não existir
-    conn.execute("""
-        INSERT OR IGNORE INTO gpkg_spatial_ref_sys VALUES (
-            'WGS 84 geodetic', 4326, 'EPSG', 4326,
+    # Garante a inserção dos SRS obrigatórios da spec OGC GeoPackage (-1, 0, 4326) e srid customizado
+    srs_rows = [
+        ("Undefined cartesian SRS", -1, "NONE", -1, "undefined", "undefined cartesian coordinate reference system"),
+        ("Undefined geographic SRS", 0, "NONE", 0, "undefined", "undefined geographic coordinate reference system"),
+        (
+            "WGS 84 geodetic",
+            4326,
+            "EPSG",
+            4326,
             'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]',
-            'longitude/latitude in decimal degrees on WGS 84'
-        )
-    """)
+            "longitude/latitude in decimal degrees on WGS 84",
+        ),
+    ]
+    if srid not in (-1, 0, 4326):
+        srs_rows.append((f"EPSG:{srid}", srid, "EPSG", srid, "undefined", f"CRS EPSG:{srid}"))
+
+    conn.executemany(
+        "INSERT OR IGNORE INTO gpkg_spatial_ref_sys "
+        "(srs_name, srs_id, organization, organization_coordsys_id, definition, description) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        srs_rows,
+    )
 
 
 def sync_table_to_gpkg(
@@ -190,8 +204,8 @@ def sync_table_to_gpkg(
                     lat_val = row[lat_col]
                     lon_val = row[lon_col]
                     if lat_val is not None and lon_val is not None:
-                        lat_f = float(lat_val)
-                        lon_f = float(lon_val)
+                        lat_f = float(str(lat_val).replace(",", "."))
+                        lon_f = float(str(lon_val).replace(",", "."))
                         lats.append(lat_f)
                         lons.append(lon_f)
                         geom_bytes = make_point_gpkg_wkb(lon_f, lat_f, srid)

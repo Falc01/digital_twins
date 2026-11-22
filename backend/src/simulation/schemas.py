@@ -7,12 +7,54 @@ rotas da API FastAPI e barramento de dados sintéticos do Pelourinho.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class _FiniteBaseModel(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+
+_VALID_DAY_OF_WEEK_STRINGS = {
+    "WEEKDAY", "UTIL", "DIAS_UTEIS", "SEMANA",
+    "SATURDAY", "SABADO", "SÁBADO",
+    "SUNDAY", "DOMINGO",
+    "MONDAY", "SEGUNDA",
+    "TUESDAY", "TERCA", "TERÇA",
+    "WEDNESDAY", "QUARTA",
+    "THURSDAY", "QUINTA",
+    "FRIDAY", "SEXTA",
+}
+
+
+def _validate_day_of_week_value(v: Any) -> Optional[Union[int, str]]:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ValueError("day_of_week booleano é inválido; informe inteiro 0..6 ou preset nominal.")
+    if isinstance(v, int):
+        if 0 <= v <= 6:
+            return v
+        raise ValueError("day_of_week numérico deve estar entre 0 e 6.")
+    if isinstance(v, str):
+        stripped = v.strip()
+        if not stripped:
+            return None
+        try:
+            idx = int(stripped)
+        except ValueError:
+            if stripped.upper() in _VALID_DAY_OF_WEEK_STRINGS:
+                return stripped
+            raise ValueError(f"Preset de day_of_week desconhecido: {v!r}.")
+        if 0 <= idx <= 6:
+            return idx
+        raise ValueError("day_of_week numérico deve estar entre 0 e 6.")
+    raise ValueError("day_of_week deve ser um inteiro entre 0 e 6 ou string de preset válida.")
 
 DEFAULT_SENSOR_ID_TO_INDEX = {
     # Nós Urbanos Topológicos v2.0 (Grafo Urbano)
@@ -70,7 +112,7 @@ def resolve_sensor_index(value: Any) -> Optional[int]:
     return None
 
 
-class UrbanGateNode(BaseModel):
+class UrbanGateNode(_FiniteBaseModel):
     """
     Entidade Urbana Neutra representando um nó de portão de entrada física no grafo urbano (Doc 01 v2.0).
     Desacoplada da camada de hardware/sensores IoT.
@@ -86,16 +128,16 @@ class UrbanGateNode(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def harmonize_ids(cls, values: Any) -> Any:
-        if isinstance(values, dict):
-            n_id = values.get("node_id")
-            s_id = values.get("sensor_id")
-            if n_id and not s_id:
-                values["sensor_id"] = n_id
-            elif s_id and not n_id:
-                values["node_id"] = s_id.replace("sensor_", "node_") if s_id.startswith("sensor_") else s_id
-            elif not n_id and not s_id:
-                pass
-        return values
+        if not isinstance(values, dict):
+            return values
+        out = dict(values)
+        n_id = out.get("node_id")
+        s_id = out.get("sensor_id")
+        if isinstance(n_id, str) and n_id and not s_id:
+            out["sensor_id"] = n_id
+        elif isinstance(s_id, str) and s_id and not n_id:
+            out["node_id"] = s_id.replace("sensor_", "node_") if s_id.startswith("sensor_") else s_id
+        return out
 
 
 class SensorGateWeight(UrbanGateNode):
@@ -103,7 +145,7 @@ class SensorGateWeight(UrbanGateNode):
     pass
 
 
-class MacroFlowConfig(BaseModel):
+class MacroFlowConfig(_FiniteBaseModel):
     """
     Parâmetros globais de calibração do modelo circadiano gaussiano e portões de entrada (Canais A e B).
     Suporta v1.0 (unimodal) e v2.0 (trimodal / Fourier K=3 com desacoplamento topológico UrbanGateNode).
@@ -132,10 +174,10 @@ class MacroFlowConfig(BaseModel):
         default=None,
         description="Fator climático pluviométrico (SUNNY, LIGHT_RAIN, HEAVY_RAIN)",
     )
-    manual_gamma: float = Field(
-        default=1.0,
+    manual_gamma: Optional[float] = Field(
+        default=None,
         ge=0.0,
-        description="Override manual de gamma pelo gestor",
+        description="Override manual de gamma pelo gestor (None = usa gamma_seasonality/estação/clima)",
     )
     peaks: Optional[List[Dict[str, float]]] = Field(
         default=None,
@@ -199,6 +241,11 @@ class MacroFlowConfig(BaseModel):
         description="Vetor de pesos dos portões de entrada (soma estritamente unitária 1.0)",
     )
 
+    @field_validator("day_of_week", mode="before")
+    @classmethod
+    def validate_day_of_week(cls, v: Any) -> Optional[Union[int, str]]:
+        return _validate_day_of_week_value(v)
+
     @property
     def step_hours(self) -> float:
         """Retorna o passo temporal Δt convertido em horas."""
@@ -216,35 +263,97 @@ class MacroFlowConfig(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def harmonize_fields(cls, values: dict) -> dict:
-        if isinstance(values, dict):
-            # Sincroniza aliases urban_gates / gates
-            if "urban_gates" in values and "gates" not in values:
-                values["gates"] = values["urban_gates"]
-            elif "gates" in values and "urban_gates" not in values:
-                values["urban_gates"] = values["gates"]
+    def harmonize_fields(cls, values: Any) -> Any:
+        if not isinstance(values, dict):
+            return values
+        out = dict(values)
 
-            # Sincroniza aliases N_max / N_max_bairro
-            if "N_max_bairro" in values and "N_max" not in values:
-                values["N_max"] = values["N_max_bairro"]
-            elif "N_max" in values and "N_max_bairro" not in values:
-                values["N_max_bairro"] = values["N_max"]
+        # Sincroniza aliases urban_gates / gates (preserva None explícito para validação Pydantic 422)
+        if "urban_gates" in out and "gates" not in out:
+            if out["urban_gates"] is not None:
+                out["gates"] = out["urban_gates"]
+        elif "gates" in out and "urban_gates" not in out:
+            if out["gates"] is not None:
+                out["urban_gates"] = out["gates"]
 
-            # Sincroniza aliases N_min / N_min_bairro
-            if "N_min_bairro" in values and "N_min" not in values:
-                values["N_min"] = values["N_min_bairro"]
-            elif "N_min" in values and "N_min_bairro" not in values:
-                values["N_min_bairro"] = values["N_min"]
+        # Sincroniza aliases N_max / N_max_bairro
+        if "N_max_bairro" in out and "N_max" not in out:
+            out["N_max"] = out["N_max_bairro"]
+        elif "N_max" in out and "N_max_bairro" not in out:
+            out["N_max_bairro"] = out["N_max"]
 
-            # Sincroniza w_weights a partir de gates se gates foi fornecido explicitamente
-            if "gates" in values and "w_weights" not in values:
-                values["w_weights"] = [g.gate_weight if hasattr(g, "gate_weight") else g["gate_weight"] for g in values["gates"]]
-            elif "w_weights" in values and "gates" not in values:
-                # Valida w_weights
-                w_list = values["w_weights"]
-                if any(w < 0.0 for w in w_list):
+        # Sincroniza aliases N_min / N_min_bairro
+        if "N_min_bairro" in out and "N_min" not in out:
+            out["N_min"] = out["N_min_bairro"]
+        elif "N_min" in out and "N_min_bairro" not in out:
+            out["N_min_bairro"] = out["N_min"]
+
+        # Sincroniza w_weights a partir de gates apenas se estrutura for válida;
+        # caso contrário, deixa Pydantic validar `gates` e retornar HTTP 422 estruturado.
+        if "gates" in out and "w_weights" not in out:
+            gates_raw = out["gates"]
+            if isinstance(gates_raw, (list, tuple)):
+                extracted: List[Any] = []
+                valid_items = True
+                for g in gates_raw:
+                    if hasattr(g, "gate_weight"):
+                        extracted.append(g.gate_weight)
+                    elif isinstance(g, dict) and "gate_weight" in g:
+                        extracted.append(g["gate_weight"])
+                    else:
+                        valid_items = False
+                        break
+                if valid_items:
+                    out["w_weights"] = extracted
+        elif "w_weights" in out and "gates" not in out:
+            w_raw = out["w_weights"]
+            if not isinstance(w_raw, (list, tuple)):
+                raise ValueError("w_weights deve ser uma lista numérica de pesos.")
+            w_floats: List[float] = []
+            for w in w_raw:
+                if w is None or isinstance(w, bool):
+                    raise ValueError("Cada peso w_j em w_weights deve ser um número válido.")
+                try:
+                    w_f = float(w)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Peso inválido em w_weights: {w!r}") from exc
+                if not math.isfinite(w_f):
+                    raise ValueError(f"Peso não-finito em w_weights: {w!r}")
+                if w_f < 0.0:
                     raise ValueError("Nenhum peso w_j pode ser negativo.")
-        return values
+                w_floats.append(w_f)
+
+            default_gates_meta = [
+                ("node_elevador_lacerda", "Elevador Lacerda", 150, 7, "GATE"),
+                ("node_praca_da_se", "Praça da Sé", 120, 5, "GATE"),
+                ("node_ladeira_do_carmo", "Ladeira do Carmo", 80, 3, "GATE"),
+                ("node_largo_pelourinho", "Largo do Pelourinho (Interno)", 200, 2, "POI"),
+            ]
+            if len(w_floats) == len(default_gates_meta):
+                out["gates"] = [
+                    {
+                        "node_id": nid,
+                        "sensor_id": nid,
+                        "nome_local": nome,
+                        "gate_weight": w_floats[idx],
+                        "max_capacity": cap,
+                        "min_baseline": mbase,
+                        "poi_type": ptype,
+                    }
+                    for idx, (nid, nome, cap, mbase, ptype) in enumerate(default_gates_meta)
+                ]
+            else:
+                out["gates"] = [
+                    {
+                        "node_id": f"node_gate_{idx}",
+                        "sensor_id": f"node_gate_{idx}",
+                        "nome_local": f"Portão {idx + 1}",
+                        "gate_weight": w_val,
+                        "poi_type": "GATE",
+                    }
+                    for idx, w_val in enumerate(w_floats)
+                ]
+        return out
 
     @model_validator(mode="after")
     def validate_weights(self) -> "MacroFlowConfig":
@@ -256,13 +365,16 @@ class MacroFlowConfig(BaseModel):
                 f"Restrição de Conservação de Fluxo violada (RF03): "
                 f"A soma dos pesos dos portões deve ser 1.0 (encontrado: {total:.4f})."
             )
+        if abs(total - 1.0) > 1e-12:
+            for g in self.gates:
+                g.gate_weight = g.gate_weight / total
         # Mantém w_weights e urban_gates espelhados com gates
         self.w_weights = [g.gate_weight for g in self.gates]
         self.urban_gates = self.gates
         return self
 
 
-class MacroFlowRequest(BaseModel):
+class MacroFlowRequest(_FiniteBaseModel):
     """
     Payload de requisição para cálculo do ciclo de macro-fluxo (Canal C).
     """
@@ -321,6 +433,11 @@ class MacroFlowRequest(BaseModel):
         description="Se True, atribui a N_rotina os novos ingressos incrementais ΔN_rotina(t) em vez do volume acumulado",
     )
 
+    @field_validator("day_of_week", mode="before")
+    @classmethod
+    def validate_day_of_week(cls, v: Any) -> Optional[Union[int, str]]:
+        return _validate_day_of_week_value(v)
+
     @model_validator(mode="before")
     @classmethod
     def resolve_config(cls, values: dict) -> dict:
@@ -332,7 +449,7 @@ class MacroFlowRequest(BaseModel):
         return values
 
 
-class SensorAllocation(BaseModel):
+class SensorAllocation(_FiniteBaseModel):
     """Alocação detalhada de pedestres calculada para um nó urbano / sensor individual."""
     node_id: Optional[str] = Field(default=None, description="Identificador do nó urbano topológico (Doc 01 v2.0)")
     sensor_id: str = Field(..., description="Identificador do sensor ou nó de portão")
@@ -360,7 +477,7 @@ class SensorAllocation(BaseModel):
         return values
 
 
-class MacroFlowResponse(BaseModel):
+class MacroFlowResponse(_FiniteBaseModel):
     """
     Payload de resposta da simulação de macro-fluxo para o instante t (Canal D).
     """
@@ -412,14 +529,14 @@ class MacroFlowResponse(BaseModel):
         return values
 
 
-class MacroFlowCurvePoint(BaseModel):
+class MacroFlowCurvePoint(_FiniteBaseModel):
     """Ponto amostral da curva circadiana contínua de 24 horas."""
     hour: float
     hour_formatted: str
     total_bairro_volume: float
 
 
-class MacroFlowCurveResponse(BaseModel):
+class MacroFlowCurveResponse(_FiniteBaseModel):
     """Série temporal de 24 horas para renderização no dashboard ou gráficos Leaflet."""
     step_hours: float
     gamma_seasonality: float
@@ -434,7 +551,7 @@ class MacroFlowCurveResponse(BaseModel):
 # Schemas para o Subsistema de Circulação de Markov & POIs (Doc 03)
 # ==============================================================================
 
-class NodeCoordinate(BaseModel):
+class NodeCoordinate(_FiniteBaseModel):
     """
     Coordenada geográfica e metadados de atratividade de um nó de rede (Canal A e B).
     """
@@ -451,12 +568,12 @@ class NodeCoordinate(BaseModel):
     max_capacity: int = Field(default=150, gt=0, description="Capacidade máxima de suporte")
 
 
-class MarkovCirculationConfig(BaseModel):
+class MarkovCirculationConfig(_FiniteBaseModel):
     """
     Parâmetros de configuração e calibração espacial da rede de Markov (Canal B).
     """
     lambda_decay: float = Field(
-        default=0.005,
+        default=0.015,
         gt=0.0,
         description="Taxa de decaimento espacial por metro lambda_d (padrão 0.015 m^-1)",
     )
@@ -564,7 +681,7 @@ class MarkovCirculationConfig(BaseModel):
         return self
 
 
-class MarkovCirculationRequest(BaseModel):
+class MarkovCirculationRequest(_FiniteBaseModel):
     """
     Payload de requisição para cálculo do ciclo de circulação e redistribuição (Canal C / D).
     """
@@ -622,8 +739,22 @@ class MarkovCirculationRequest(BaseModel):
         description="Vetor explícito de atratividade alpha_j(t) de dimensão J (opcional)",
     )
 
+    @field_validator("current_state_N")
+    @classmethod
+    def validate_non_negative_state(cls, v: Optional[List[float]]) -> Optional[List[float]]:
+        if v is not None and any(x < 0.0 for x in v):
+            raise ValueError("current_state_N não pode conter contagens negativas.")
+        return v
 
-class MarkovNodeFlow(BaseModel):
+    @field_validator("alpha_override")
+    @classmethod
+    def validate_positive_alphas(cls, v: Optional[List[float]]) -> Optional[List[float]]:
+        if v is not None and any(x <= 0.0 for x in v):
+            raise ValueError("alpha_override deve conter valores estritamente positivos (> 0).")
+        return v
+
+
+class MarkovNodeFlow(_FiniteBaseModel):
     """Detalhamento de fluxo migratório em um nó individual da malha urbana."""
     sensor_id: str
     nome_local: str
@@ -636,7 +767,7 @@ class MarkovNodeFlow(BaseModel):
     final_propagated_pedestrians: float = Field(..., description="Lotação propagada final N_j,propagado(t+1)")
 
 
-class MarkovCirculationResponse(BaseModel):
+class MarkovCirculationResponse(_FiniteBaseModel):
     """
     Payload de resposta da propagação de circulação de rede de Markov (Canal D).
     """
@@ -681,7 +812,7 @@ class MarkovCirculationResponse(BaseModel):
 # Schemas para Subsistema de Injeção Dinâmica de Eventos (Doc 02)
 # ==============================================================================
 
-class EventRule(BaseModel):
+class EventRule(_FiniteBaseModel):
     """
     Especificação de Evento Cultural / Espectáculo (Modo 1 e Modo 2).
     """
@@ -698,6 +829,13 @@ class EventRule(BaseModel):
     march_velocity_kmh: float = Field(default=2.0, gt=0.0, description="Velocidade média de marcha em km/h (cortejos)")
     day_of_week: Optional[int] = Field(None, ge=0, le=6, description="Dia da semana (0=Segunda, 6=Domingo) para eventos recorrentes")
     is_recurring: bool = Field(default=False, description="Indica se é uma regra semanal recorrente (Modo 1)")
+
+    @field_validator("waypoints")
+    @classmethod
+    def validate_non_negative_waypoints(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if v is not None and any(idx < 0 for idx in v):
+            raise ValueError("waypoints não pode conter índices negativos.")
+        return v
 
     @model_validator(mode="before")
     @classmethod
@@ -741,7 +879,7 @@ class EventRule(BaseModel):
         return self
 
 
-class EventsInjectionConfig(BaseModel):
+class EventsInjectionConfig(_FiniteBaseModel):
     """
     Configuração global do subsistema de injeção de eventos.
     """
@@ -754,9 +892,12 @@ class EventsInjectionConfig(BaseModel):
     monte_carlo_prob: float = Field(default=0.15, ge=0.0, le=1.0, description="Probabilidade p de manifestação espontânea à tarde")
     min_capacity_ratio: float = Field(default=0.30, ge=0.0, le=1.0, description="Piso mínimo de corte de capacidade (0.30 * N_max)")
     max_capacity_ratio: float = Field(default=0.95, ge=0.0, le=1.0, description="Teto máximo de trava de capacidade (0.95 * N_max)")
+    carnaval_gamma_multiplier: float = Field(default=2.50, ge=1.0, description="Multiplicador gamma sazonal automático no Carnaval")
+    carnaval_gate_inflow_cap: float = Field(default=120.0, ge=10.0, description="Teto de vazão máxima nos portais de revista PMBA")
+    carnaval_curfew_hours: float = Field(default=4.0, ge=0.0, le=24.0, description="Ápice estendido até a madrugada (04h00)")
 
 
-class EventsInjectionRequest(BaseModel):
+class EventsInjectionRequest(_FiniteBaseModel):
     """
     Payload de requisição para cálculo do vetor de injeção de eventos E(t) (Canal C).
     """
@@ -783,8 +924,15 @@ class EventsInjectionRequest(BaseModel):
     enable_mode2: bool = Field(default=True, description="Ativar Modo 2 (Agenda Externa Pontual)")
     enable_mode3: bool = Field(default=True, description="Ativar Modo 3 (Monte Carlo Estocástico)")
 
+    @field_validator("node_capacities")
+    @classmethod
+    def validate_non_negative_capacities(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if v is not None and any(c < 0 for c in v):
+            raise ValueError("node_capacities não pode conter capacidades negativas.")
+        return v
 
-class EventNodeBonus(BaseModel):
+
+class EventNodeBonus(_FiniteBaseModel):
     """Bônus de público injetado em um nó específico."""
     sensor_id: str
     sensor_index: int
@@ -793,7 +941,7 @@ class EventNodeBonus(BaseModel):
     active_events_count: int = Field(..., description="Número de eventos ativos impactando este nó")
 
 
-class EventsInjectionResponse(BaseModel):
+class EventsInjectionResponse(_FiniteBaseModel):
     """
     Payload de resposta contendo o vetor de injeção de eventos E(t) (Canal D).
     """
@@ -809,6 +957,8 @@ class EventsInjectionResponse(BaseModel):
         default_factory=list,
         description="Lista de eventos que contribuíram ativamente com E_j > 0.01",
     )
+    carnaval_preset_applied: bool = Field(default=False, description="Indica se o preset de Carnaval esteve ativo")
+    carnaval_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Metadados operacionais e parâmetros do preset de Carnaval")
 
 
 # ==============================================================================
@@ -824,7 +974,7 @@ class SensorNoiseType(str, Enum):
     OU = "OU"
 
 
-class SensorNodeMetadata(BaseModel):
+class SensorNodeMetadata(_FiniteBaseModel):
     """Metadados físicos e espaciais de um nó de sensoriamento IoT."""
     sensor_id: str = Field(..., description="Identificador único do nó/sensor")
     nome_local: str = Field(..., description="Nome amigável do logradouro ou POI monitorado")
@@ -843,7 +993,7 @@ class SensorNodeMetadata(BaseModel):
     )
 
 
-class RichardsSaturationConfig(BaseModel):
+class RichardsSaturationConfig(_FiniteBaseModel):
     """Parâmetros da barreira de capacidade logística de Richards (Canal B)."""
     kappa: float = Field(
         default=0.08,
@@ -862,7 +1012,7 @@ class RichardsSaturationConfig(BaseModel):
     )
 
 
-class SensorNoiseConfig(BaseModel):
+class SensorNoiseConfig(_FiniteBaseModel):
     """Parâmetros dos métodos de ruído instrumental estocástico (RF03)."""
     method: SensorNoiseType = Field(
         default=SensorNoiseType.ORNSTEIN_UHLENBECK,
@@ -894,7 +1044,7 @@ class SensorNoiseConfig(BaseModel):
     )
 
 
-class SensorSaturationConfig(BaseModel):
+class SensorSaturationConfig(_FiniteBaseModel):
     """Configuração consolidada do subsistema de saturação, ruído e sensoriamento IoT."""
     richards: RichardsSaturationConfig = Field(
         default_factory=RichardsSaturationConfig,
@@ -961,7 +1111,7 @@ class SensorSaturationConfig(BaseModel):
     )
 
 
-class SensorSaturationRequest(BaseModel):
+class SensorSaturationRequest(_FiniteBaseModel):
     """Payload de requisição para execução do subsistema de sensoriamento (Doc 04)."""
     N_bruto: Optional[List[float]] = Field(
         default=None,
@@ -1001,6 +1151,12 @@ class SensorSaturationRequest(BaseModel):
         gt=0.0,
         description="Duração do ciclo temporal Delta t em minutos",
     )
+    day_of_week: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=6,
+        description="Dia da semana (0=Segunda, ..., 6=Domingo) para modulação dos subsistemas",
+    )
     noise_method: Optional[str] = Field(
         default=None,
         description="Override opcional do método de ruído (NONE, UNIFORM, GAUSSIAN, ORNSTEIN_UHLENBECK)",
@@ -1034,7 +1190,7 @@ class SensorSaturationRequest(BaseModel):
         return values
 
 
-class SensorTelemetryItem(BaseModel):
+class SensorTelemetryItem(_FiniteBaseModel):
     """Leitura emitida por um sensor individual compatível com Leaflet e GeoPackage."""
     sensor_id: str
     nome_local: str
@@ -1050,7 +1206,7 @@ class SensorTelemetryItem(BaseModel):
     noise_val: Optional[float] = Field(None, description="Perturbação instrumental injetada epsilon_j")
 
 
-class SensorTelemetryResponse(BaseModel):
+class SensorTelemetryResponse(_FiniteBaseModel):
     """Payload consolidado de telemetria IoT emitido para o Datalake e Mapa Leaflet (RF05)."""
     timestamp_iso: str = Field(default_factory=lambda: datetime.now().isoformat())
     current_time_hours: float
