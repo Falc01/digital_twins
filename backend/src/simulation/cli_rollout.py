@@ -218,7 +218,7 @@ def main():
     macro_cfg = MacroFlowConfig(
         N_max=args.n_max,
         N_min=args.n_min,
-        gamma_seasonality=args.gamma,
+        manual_gamma=args.gamma,
         regime=args.regime,
     )
 

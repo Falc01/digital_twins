@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -72,14 +73,22 @@ def calculate_richards_saturation(
         raise ValueError(
             f"Dimensões incompatíveis: N_bruto ({n_in.shape}) e N_max ({n_ceiling.shape})"
         )
+    if not np.all(np.isfinite(n_in)):
+        raise ValueError("N_bruto deve conter apenas números finitos.")
+    if not np.all(np.isfinite(n_ceiling)) or np.any(n_ceiling <= 0.0):
+        raise ValueError("N_max deve conter apenas números finitos e estritamente positivos (> 0).")
 
     # Inflexão padrão: metade da capacidade máxima (lambda_0 = N_max / 2)
     if lambda_0 is None:
         l0 = n_ceiling * 0.5
     else:
         l0 = np.asarray(lambda_0, dtype=np.float64)
+    if not np.all(np.isfinite(l0)):
+        raise ValueError("lambda_0 deve conter apenas números finitos.")
 
     k = np.asarray(kappa, dtype=np.float64)
+    if not np.all(np.isfinite(k)) or np.any(k <= 0.0):
+        raise ValueError("kappa deve ser finito e estritamente positivo (> 0).")
 
     # Prevenção de overflow/underflow em exp(-kappa * (N - lambda_0))
     # z no intervalo [-60.0, 60.0] garante precisão de ponto flutuante IEEE-754
@@ -139,6 +148,10 @@ def generate_sensor_noise(
     Returns:
         Tuple[np.ndarray, np.ndarray]: (ruido_atual, proximo_estado)
     """
+    if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or int(size) <= 0:
+        raise ValueError("size deve ser um inteiro estritamente positivo (> 0).")
+    size = int(size)
+
     if rng is None:
         rng = np.random.default_rng()
 
@@ -151,22 +164,41 @@ def generate_sensor_noise(
         return eps, eps.copy()
 
     if norm_method == "UNIFORM":
+        if not math.isfinite(uniform_range_R) or uniform_range_R < 0.0:
+            raise ValueError("uniform_range_R deve ser finito e não-negativo (>= 0).")
         eps = rng.uniform(-uniform_range_R, uniform_range_R, size=size).astype(np.float64)
         return eps, eps.copy()
 
     if norm_method == "GAUSSIAN":
+        if not math.isfinite(gaussian_sigma) or gaussian_sigma < 0.0:
+            raise ValueError("gaussian_sigma deve ser finito e não-negativo (>= 0).")
         eps = rng.normal(0.0, gaussian_sigma, size=size).astype(np.float64)
         return eps, eps.copy()
 
     if norm_method in ("ORNSTEIN_UHLENBECK", "OU"):
-        if prev_state is None or len(prev_state) != size:
+        if not math.isfinite(dt_hours) or dt_hours <= 0.0:
+            raise ValueError("dt_hours deve ser finito e estritamente positivo (> 0).")
+        if not math.isfinite(ou_theta) or ou_theta <= 0.0:
+            raise ValueError("ou_theta deve ser finito e estritamente positivo (> 0).")
+        if not math.isfinite(ou_sigma) or ou_sigma < 0.0:
+            raise ValueError("ou_sigma deve ser finito e não-negativo (>= 0).")
+
+        if prev_state is None:
             current_eps = np.zeros(size, dtype=np.float64)
         else:
-            current_eps = np.asarray(prev_state, dtype=np.float64)
+            prev_arr = np.asarray(prev_state, dtype=np.float64)
+            if prev_arr.ndim != 1:
+                raise ValueError("prev_state de Ornstein-Uhlenbeck deve ser um vetor 1D.")
+            if len(prev_arr) != size:
+                current_eps = np.zeros(size, dtype=np.float64)
+            else:
+                if not np.all(np.isfinite(prev_arr)):
+                    raise ValueError("prev_state de Ornstein-Uhlenbeck deve conter apenas valores finitos.")
+                current_eps = prev_arr
 
-        dt = max(dt_hours, 1e-6)
-        theta = max(ou_theta, 1e-6)
-        sigma = max(ou_sigma, 0.0)
+        dt = float(dt_hours)
+        theta = float(ou_theta)
+        sigma = float(ou_sigma)
 
         # Fator de decaimento determínico: exp(-theta * dt)
         decay = math.exp(-theta * dt)
@@ -213,6 +245,11 @@ def clip_and_discretize_sensor_readings(
     eps_arr = np.asarray(epsilon, dtype=np.float64)
     ceil_arr = np.asarray(N_max, dtype=np.float64)
 
+    if not (np.all(np.isfinite(s_arr)) and np.all(np.isfinite(eps_arr)) and np.all(np.isfinite(ceil_arr))):
+        raise ValueError("S, epsilon e N_max devem conter apenas números finitos.")
+    if np.any(ceil_arr < 0.0):
+        raise ValueError("N_max não pode conter valores negativos.")
+
     raw_signal = s_arr + eps_arr
     rounded = np.rint(raw_signal)
     bounded = np.clip(rounded, 0.0, ceil_arr)
@@ -256,9 +293,12 @@ class SensorSaturationSimulator:
     ) -> None:
         self.config = config or SensorSaturationConfig()
         active_seed = seed if seed is not None else self.config.noise.seed
+        self._active_seed = active_seed
         self._rng = np.random.default_rng(active_seed)
+        self._events_rng = np.random.default_rng(active_seed)
         self._ou_noise_state: Optional[np.ndarray] = None
         self._latest_response: Optional[SensorTelemetryResponse] = None
+        self._lock = threading.RLock()
 
     @property
     def node_count(self) -> int:
@@ -296,8 +336,10 @@ class SensorSaturationSimulator:
         )
 
     def reset_state(self) -> None:
-        """Reinicia o estado interno do ruído de Ornstein-Uhlenbeck para zero."""
-        self._ou_noise_state = None
+        """Reinicia o estado interno do ruído de Ornstein-Uhlenbeck e RNG de eventos."""
+        with self._lock:
+            self._ou_noise_state = None
+            self._events_rng = np.random.default_rng(self._active_seed)
 
     def evaluate(
         self,
@@ -322,20 +364,63 @@ class SensorSaturationSimulator:
         4. Discretiza e aplica limitador estrito [0, N_max];
         5. Constrói o payload de telemetria IoT e opcionalmente persiste no GeoPackage.
         """
+        with self._lock:
+            return self._evaluate_unlocked(
+                N_bruto=N_bruto,
+                N_propagado=N_propagado,
+                N_rotina=N_rotina,
+                delta_N_rotina=delta_N_rotina,
+                vector_E_eventos=vector_E_eventos,
+                current_time_hours=current_time_hours,
+                step_minutes=step_minutes,
+                noise_method=noise_method,
+                persist_telemetry=persist_telemetry,
+                reset_noise_state=reset_noise_state,
+                day_of_week=day_of_week,
+                table_manager=table_manager,
+            )
+
+    def _evaluate_unlocked(
+        self,
+        N_bruto: Optional[Union[np.ndarray, List[float]]] = None,
+        N_propagado: Optional[Union[np.ndarray, List[float]]] = None,
+        N_rotina: Optional[Union[np.ndarray, List[float]]] = None,
+        delta_N_rotina: Optional[Union[np.ndarray, List[float]]] = None,
+        vector_E_eventos: Optional[Union[np.ndarray, List[float]]] = None,
+        current_time_hours: Optional[float] = None,
+        step_minutes: Optional[float] = None,
+        noise_method: Optional[Union[str, SensorNoiseType]] = None,
+        persist_telemetry: bool = False,
+        reset_noise_state: bool = False,
+        day_of_week: Optional[int] = None,
+        table_manager: Any = None,
+    ) -> SensorTelemetryResponse:
         if reset_noise_state:
             self.reset_state()
 
-        t_hours = (
-            current_time_hours
-            if current_time_hours is not None
-            else (datetime.now().hour + datetime.now().minute / 60.0)
+        if current_time_hours is not None and not math.isfinite(current_time_hours):
+            raise ValueError("current_time_hours deve ser um número finito.")
+
+        use_system_clock = current_time_hours is None
+        now = datetime.now()
+        t_hours = current_time_hours if not use_system_clock else (now.hour + now.minute / 60.0)
+        effective_dow = (
+            day_of_week
+            if day_of_week is not None
+            else (now.weekday() if use_system_clock else None)
         )
         dt_min = step_minutes if step_minutes is not None else self.config.step_minutes
+        if not math.isfinite(dt_min) or dt_min <= 0.0:
+            raise ValueError("step_minutes deve ser finito e estritamente positivo (> 0).")
         dt_hours = dt_min / 60.0
 
         # RF01: Determinação do vetor de fluxo físico bruto N_bruto
         if N_bruto is not None:
             n_raw = np.asarray(N_bruto, dtype=np.float64)
+            if n_raw.ndim != 1 or len(n_raw) == 0:
+                raise ValueError("N_bruto deve ser um vetor 1D não vazio.")
+            if not np.all(np.isfinite(n_raw)):
+                raise ValueError("N_bruto deve conter apenas valores finitos.")
             size = len(n_raw)
         else:
             # Integração nodal elemento a elemento: N_prop + Delta_N_rotina + E_eventos
@@ -344,23 +429,37 @@ class SensorSaturationSimulator:
             # 1. Componente de propagação de Markov (Doc 03)
             if N_propagado is not None:
                 prop_arr = np.asarray(N_propagado, dtype=np.float64)
+                if prop_arr.ndim != 1 or not np.all(np.isfinite(prop_arr)):
+                    raise ValueError("N_propagado deve ser um vetor 1D com valores finitos.")
             else:
                 from src.simulation.markov_circulation import MarkovCirculationSimulator
                 markov_sim = MarkovCirculationSimulator()
-                markov_res = markov_sim.propagate(t_hours=t_hours, step_minutes=dt_min)
+                markov_res = markov_sim.propagate(
+                    t_hours=t_hours,
+                    step_minutes=dt_min,
+                    day_of_week=effective_dow,
+                )
                 prop_arr = np.asarray(markov_res.vector_N_propagado, dtype=np.float64)
 
             # 2. Componente de novos ingressos nos portões de rotina (Doc 01)
             if delta_N_rotina is not None:
                 rot_arr = np.asarray(delta_N_rotina, dtype=np.float64)
+                if rot_arr.ndim != 1 or not np.all(np.isfinite(rot_arr)):
+                    raise ValueError("delta_N_rotina deve ser um vetor 1D com valores finitos.")
             elif N_rotina is not None:
                 rot_arr = np.asarray(N_rotina, dtype=np.float64)
+                if rot_arr.ndim != 1 or not np.all(np.isfinite(rot_arr)):
+                    raise ValueError("N_rotina deve ser um vetor 1D com valores finitos.")
             else:
                 from src.simulation.macro_flow import MacroFlowSimulator
                 macro_sim = MacroFlowSimulator()
-                macro_res = macro_sim.evaluate(t_hours=t_hours, step_minutes=dt_min)
+                macro_res = macro_sim.evaluate(
+                    t_hours=t_hours,
+                    step_minutes=dt_min,
+                    day_of_week=effective_dow,
+                )
                 # Adapta tamanho caso a malha de portões do Doc 01 tenha tamanho diferente
-                base_rot = np.asarray(macro_res.delta_N_rotina or macro_res.N_rotina, dtype=np.float64)
+                base_rot = np.asarray(macro_res.delta_N_rotina or macro_res.vector_N_rotina, dtype=np.float64)
                 rot_arr = np.zeros(len(prop_arr), dtype=np.float64)
                 min_len = min(len(base_rot), len(rot_arr))
                 rot_arr[:min_len] = base_rot[:min_len]
@@ -368,10 +467,23 @@ class SensorSaturationSimulator:
             # 3. Componente de injeção de eventos (Doc 02)
             if vector_E_eventos is not None:
                 evt_arr = np.asarray(vector_E_eventos, dtype=np.float64)
+                if evt_arr.ndim != 1 or not np.all(np.isfinite(evt_arr)):
+                    raise ValueError("vector_E_eventos deve ser um vetor 1D com valores finitos.")
             else:
                 from src.simulation.events_injection import EventsInjectionSimulator
                 events_sim = EventsInjectionSimulator()
-                evt_res = events_sim.evaluate(current_time_hours=t_hours, day_of_week=day_of_week)
+                caps_int = [int(c) for c in self.node_capacities]
+                evt_seed = (
+                    int(self._events_rng.integers(0, 2**31 - 1))
+                    if self._active_seed is not None
+                    else None
+                )
+                evt_res = events_sim.evaluate(
+                    current_time_hours=t_hours,
+                    day_of_week=effective_dow,
+                    node_capacities=caps_int,
+                    seed=evt_seed,
+                )
                 base_evt = np.asarray(evt_res.vector_E_eventos, dtype=np.float64)
                 evt_arr = np.zeros(len(prop_arr), dtype=np.float64)
                 min_len = min(len(base_evt), len(evt_arr))
@@ -553,9 +665,10 @@ class SensorSaturationSimulator:
 
     def get_latest_telemetry(self) -> Optional[SensorTelemetryResponse]:
         """Retorna o cache da última leitura de telemetria gerada ou gera uma instantânea."""
-        if self._latest_response is not None:
-            return self._latest_response
-        return self.evaluate()
+        with self._lock:
+            if self._latest_response is not None:
+                return self._latest_response
+            return self.evaluate()
 
 
 # Instância singleton padrão do simulador calibrada para a rede de sensoriamento do Pelourinho
@@ -577,9 +690,12 @@ def simulate_sensor_telemetry(
 
     req = request or SensorSaturationRequest()
 
+    n_bruto_val = req.N_bruto if req.N_bruto is not None else req.vector_N_bruto
+    n_prop_val = req.N_propagado if req.N_propagado is not None else req.vector_N_propagado
+
     return sim.evaluate(
-        N_bruto=req.N_bruto or req.vector_N_bruto,
-        N_propagado=req.N_propagado or req.vector_N_propagado,
+        N_bruto=n_bruto_val,
+        N_propagado=n_prop_val,
         N_rotina=req.N_rotina,
         delta_N_rotina=req.delta_N_rotina,
         vector_E_eventos=req.vector_E_eventos,
@@ -588,5 +704,6 @@ def simulate_sensor_telemetry(
         noise_method=req.noise_method,
         persist_telemetry=req.persist_telemetry,
         reset_noise_state=req.reset_noise_state,
+        day_of_week=req.day_of_week,
         table_manager=table_manager,
     )

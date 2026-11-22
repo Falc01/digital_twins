@@ -4,6 +4,7 @@ import os
 import copy
 import time
 import pickle
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from ._matrix import MatrixStore
@@ -13,6 +14,26 @@ from ._types import (
     DuplicateColumnError, TypeMismatchError, ColumnNameError,
     MAX_NAME_LEN,
 )
+
+
+def validate_table_name(name: str, folder: Optional[str] = None) -> str:
+    """Valida nome de tabela impedindo vazio, excesso de tamanho ou path traversal."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Nome da tabela deve ser uma string não vazia.")
+    if len(name) > MAX_NAME_LEN:
+        raise ValueError(f"Nome excede {MAX_NAME_LEN} caracteres")
+    if (
+        any(ch in name for ch in ("/", "\\", "\x00", ":"))
+        or ".." in name
+        or name in (".", "..")
+    ):
+        raise ValueError(f"Nome de tabela inválido: '{name}'.")
+    if folder is not None:
+        base = Path(folder).resolve()
+        target = (base / f"{name}.dyndb").resolve()
+        if target.parent != base:
+            raise ValueError(f"Caminho de tabela fora do diretório permitido: '{name}'.")
+    return name
 
 class DynRow:
 
@@ -67,8 +88,7 @@ class DynRow:
 class DynTable:
 
     def __init__(self, name: str) -> None:
-        if len(name) > MAX_NAME_LEN:
-            raise ValueError(f"Nome excede {MAX_NAME_LEN} caracteres")
+        validate_table_name(name)
         self.name        = name
         self._store      = MatrixStore()
         self._columns:   dict[str, DynColumn] = {}
@@ -237,6 +257,7 @@ class DynTable:
 
 
     def save(self, folder: str = ".") -> None:
+        validate_table_name(self.name, folder)
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, f"{self.name}.dyndb")
         with open(path, "wb") as f:
@@ -244,6 +265,7 @@ class DynTable:
 
     @classmethod
     def load(cls, folder: str, name: str) -> "DynTable":
+        validate_table_name(name, folder)
         path = os.path.join(folder, f"{name}.dyndb")
         if not os.path.exists(path):
             raise FileNotFoundError(

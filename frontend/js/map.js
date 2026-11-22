@@ -13,6 +13,14 @@ import { AC, attrActive, MKS, SENSORS, PENDING_SENSORS, sensorColor, attrColor, 
 import { selSensor } from './ui.js';
 import { patchSensor } from './api.js';
 
+const escHtml = (v) => String(v ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+const escJs = (v) => escHtml(String(v ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+
 /* ── INSTÂNCIAS GLOBAIS DO MAPA ─────────────────────────────────── */
 export let map;
 
@@ -71,13 +79,10 @@ export function initMap() {
     }),
 
     /**
-     * Grade Campus via WMS do QGIS Server.
-     * BUG CORRIGIDO: camada 'grid' estava ausente nos if-chains
-     * do código original, tornando o botão não-funcional.
-     * Agora é tratada automaticamente pelo togLayer() dinâmico.
+     * Camada Vetorial WMS do QGIS Server (sincronizada com a tabela ativa do DataLake).
      */
     grid: L.tileLayer.wms(`${window.QGIS_BASE ?? 'http://localhost:8080'}/wms`, {
-      layers:      'grade_campus',
+      layers:      'sensor_readings_demo',
       format:      'image/png',
       transparent: true,
       version:     '1.3.0',
@@ -101,6 +106,14 @@ export function initMap() {
     const lbl = document.getElementById('wms-lbl');
     if (lbl) lbl.textContent = 'WMS → QGIS Server :8080';
   });
+}
+
+/** Atualiza a camada WMS ativa para acompanhar a tabela selecionada no DataLake. */
+export function updateWmsGridLayer(layerName) {
+  const gridLayer = activeLayers?.grid;
+  if (gridLayer && typeof gridLayer.setParams === 'function') {
+    gridLayer.setParams({ layers: layerName || 'sensor_readings_demo' });
+  }
 }
 
 /* ── TOGGLE DE CAMADAS (DINÂMICO, SEM IF POR CAMADA) ────────────── */
@@ -177,23 +190,28 @@ export function puContent(s) {
       };
       const col = attrColor(k, v);
       return `<div class="pu-card">
-        <div class="pu-lbl" title="${c.lbl}">${c.lbl}</div>
-        <div class="pu-val" style="color:${col}">${v}<span class="pu-unit"> ${c.unit}</span></div>
+        <div class="pu-lbl" title="${escHtml(c.lbl)}">${escHtml(c.lbl)}</div>
+        <div class="pu-val" style="color:${col}">${escHtml(v)}<span class="pu-unit"> ${escHtml(c.unit)}</span></div>
       </div>`;
     }).join('');
+
+  const sid = escHtml(s.id);
+  const sidJs = escJs(s.id);
+  const sname = escHtml(s.name);
+  const sblk = escHtml(s.blk);
 
   return `<div class="pu">
     <div class="pu-hd">
       <div>
-        <div class="pu-nm" id="pnm-${s.id}">${s.name}</div>
-        <div class="pu-id">${s.id} · ${s.blk}</div>
+        <div class="pu-nm" id="pnm-${sid}">${sname}</div>
+        <div class="pu-id">${sid} · ${sblk}</div>
       </div>
       <span class="badge" style="background:transparent;border-color:${sc};color:${sc};padding:2px 7px;font-size:9px;margin-left:8px">${sl}</span>
     </div>
     <div class="pu-grid">${cards}</div>
     <div class="pu-ft">
-      <button class="btn-edit" onclick="window.__ui.initEditName('${s.id}')" id="be-${s.id}">Editar Nome</button>
-      <span style="font-size:9px;color:var(--t2)">/api/v1/sensors/${s.id}</span>
+      <button class="btn-edit" onclick="window.__ui.initEditName('${sidJs}')" id="be-${sid}">Editar Nome</button>
+      <span style="font-size:9px;color:var(--t2)">/api/v1/sensors/${sid}</span>
     </div>
   </div>`;
 }

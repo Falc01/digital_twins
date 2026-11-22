@@ -6,10 +6,21 @@ const PORT = 5000;
 const ROOT_DIR = __dirname;
 
 const server = http.createServer((req, res) => {
-  let filePath = path.join(ROOT_DIR, req.url === '/' ? 'index.html' : req.url);
-  
-  // Segurança: prevenir directory traversal
-  if (!filePath.startsWith(ROOT_DIR)) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent((req.url || '/').split('?')[0]);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('Bad Request');
+    return;
+  }
+
+  const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const filePath = path.resolve(ROOT_DIR, relPath);
+  const rootWithSep = ROOT_DIR.endsWith(path.sep) ? ROOT_DIR : ROOT_DIR + path.sep;
+
+  // Segurança: prevenir directory traversal e bypass por prefixo de diretório irmão
+  if (filePath !== ROOT_DIR && !filePath.startsWith(rootWithSep)) {
     res.writeHead(403, { 'Content-Type': 'text/plain' });
     res.end('Forbidden');
     return;

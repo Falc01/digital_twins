@@ -8,12 +8,15 @@ Expõe endpoints para:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import math
+from typing import Any, Dict, List, Optional, Union
 from fastapi import APIRouter, HTTPException, Query, Depends
 
 from src.simulation.macro_flow import (
     MacroFlowSimulator,
+    calculate_gamma_seasonality,
     calculate_macro_flow,
+    get_day_preset,
 )
 from src.simulation.markov_circulation import (
     MarkovCirculationSimulator,
@@ -69,6 +72,47 @@ def get_macro_flow_config() -> MacroFlowConfig:
     return _DEFAULT_SIMULATOR.config
 
 
+def _require_finite(val: Optional[float], name: str) -> None:
+    if val is not None and not math.isfinite(val):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Parâmetro '{name}' deve ser um número finito.",
+        )
+
+
+def _parse_day_of_week(raw: Optional[str]) -> Optional[Union[int, str]]:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        idx = int(stripped)
+    except ValueError:
+        return stripped
+    if idx < 0 or idx > 6:
+        raise HTTPException(
+            status_code=422,
+            detail="Parâmetro 'day_of_week' numérico deve estar entre 0 e 6.",
+        )
+    return idx
+
+
+def _resolve_macro_config(payload: MacroFlowRequest) -> Optional[MacroFlowConfig]:
+    base_cfg = payload.config or payload.config_override
+    overrides: Dict[str, Any] = {}
+    if payload.peaks is not None:
+        overrides["peaks"] = payload.peaks
+    if payload.fourier_harmonics is not None:
+        overrides["fourier_harmonics"] = payload.fourier_harmonics
+    if payload.fourier_beta0 is not None:
+        overrides["fourier_beta0"] = payload.fourier_beta0
+    if not overrides:
+        return base_cfg
+    target_cfg = base_cfg if base_cfg is not None else MacroFlowConfig()
+    return target_cfg.model_copy(update=overrides)
+
+
 @router.post("/macro-flow/calculate", response_model=MacroFlowResponse)
 def calculate_macro_flow_endpoint(
     payload: MacroFlowRequest,
@@ -87,14 +131,28 @@ def calculate_macro_flow_endpoint(
             sensor_ids = []
 
     try:
+        resolved_cfg = _resolve_macro_config(payload)
+        effective_dow = (
+            payload.day_of_week
+            if payload.day_of_week is not None
+            else (resolved_cfg.day_of_week if resolved_cfg is not None else None)
+        )
+        effective_regime = payload.regime
+        if effective_regime is None and effective_dow is not None:
+            if resolved_cfg is None or "regime" not in resolved_cfg.model_fields_set:
+                effective_regime = "trimodal"
         response = calculate_macro_flow(
             current_time_hours=payload.current_time_hours if payload.current_time_hours is not None else 16.5,
             gamma_seasonality=payload.gamma_seasonality,
-            config=payload.config or payload.config_override,
+            config=resolved_cfg,
             sensor_ids=sensor_ids if sensor_ids else None,
             step_minutes=payload.step_minutes,
             use_incremental=payload.use_incremental or False,
-            regime=payload.regime,
+            regime=effective_regime,
+            day_of_week=payload.day_of_week,
+            season=payload.season,
+            weather=payload.weather,
+            manual_gamma=payload.manual_gamma,
         )
         return response
     except ValueError as e:
@@ -109,18 +167,36 @@ def evaluate_macro_flow(payload: MacroFlowRequest) -> MacroFlowResponse:
     
     Se current_time_hours for omitido, utiliza o horário operacional atual do servidor.
     """
-    sim = _DEFAULT_SIMULATOR
-    active_cfg = payload.config or payload.config_override
-    if active_cfg:
-        sim = MacroFlowSimulator(config=active_cfg)
+    try:
+        active_cfg = _resolve_macro_config(payload)
+        sim = MacroFlowSimulator(config=active_cfg) if active_cfg else _DEFAULT_SIMULATOR
+        effective_dow = (
+            payload.day_of_week
+            if payload.day_of_week is not None
+            else (active_cfg.day_of_week if active_cfg is not None else None)
+        )
+        effective_regime = payload.regime
+        if effective_regime is None and effective_dow is not None:
+            if active_cfg is None or "regime" not in active_cfg.model_fields_set:
+                effective_regime = "trimodal"
 
-    result = sim.evaluate(
-        t_hours=payload.current_time_hours,
-        gamma=payload.gamma_seasonality,
-        step_minutes=payload.step_minutes,
-        regime=payload.regime,
-    )
-    return result.to_response()
+        result = sim.evaluate(
+            t_hours=payload.current_time_hours,
+            gamma=payload.gamma_seasonality,
+            step_minutes=payload.step_minutes,
+            regime=effective_regime,
+            day_of_week=payload.day_of_week,
+            season=payload.season,
+            weather=payload.weather,
+            manual_gamma=payload.manual_gamma,
+        )
+        resp = result.to_response()
+        if payload.use_incremental:
+            resp.N_rotina = list(resp.delta_N_rotina)
+            resp.vector_N_rotina = list(resp.delta_N_rotina)
+        return resp
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/macroflow", response_model=MacroFlowResponse)
@@ -145,10 +221,46 @@ def get_macro_flow_instant(
         None,
         description="Regime circadiano: 'unimodal', 'trimodal' ou 'fourier' (Doc 01 v2.0)",
     ),
+    day_of_week: Optional[str] = Query(
+        None,
+        description="Preset por dia da semana (0..6 ou WEEKDAY, SATURDAY, SUNDAY)",
+    ),
+    season: Optional[str] = Query(
+        None,
+        description="Estação do ano (SUMMER, SPRING, AUTUMN, WINTER)",
+    ),
+    weather: Optional[str] = Query(
+        None,
+        description="Fator climático (SUNNY, LIGHT_RAIN, HEAVY_RAIN)",
+    ),
+    manual_gamma: Optional[float] = Query(
+        None,
+        ge=0.0,
+        le=100.0,
+        description="Override manual de gamma",
+    ),
 ) -> MacroFlowResponse:
     """Consulta rápida via GET do estado do macro-fluxo instantâneo."""
-    result = _DEFAULT_SIMULATOR.evaluate(t_hours=time_hours, gamma=gamma, step_minutes=step_minutes, regime=regime)
-    return result.to_response()
+    _require_finite(time_hours, "time_hours")
+    _require_finite(gamma, "gamma")
+    _require_finite(step_minutes, "step_minutes")
+    _require_finite(manual_gamma, "manual_gamma")
+    parsed_dow = _parse_day_of_week(day_of_week)
+    effective_regime = regime if regime is not None else ("trimodal" if parsed_dow is not None else None)
+    try:
+        result = _DEFAULT_SIMULATOR.evaluate(
+            t_hours=time_hours,
+            gamma=gamma,
+            step_minutes=step_minutes,
+            regime=effective_regime,
+            day_of_week=parsed_dow,
+            season=season,
+            weather=weather,
+            manual_gamma=manual_gamma,
+        )
+        return result.to_response()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/macroflow/curve", response_model=MacroFlowCurveResponse)
@@ -169,22 +281,78 @@ def get_macro_flow_24h_curve(
         None,
         description="Regime circadiano: 'unimodal', 'trimodal' ou 'fourier' (Doc 01 v2.0)",
     ),
+    day_of_week: Optional[str] = Query(
+        None,
+        description="Preset por dia da semana (0..6 ou WEEKDAY, SATURDAY, SUNDAY)",
+    ),
+    season: Optional[str] = Query(
+        None,
+        description="Estação do ano (SUMMER, SPRING, AUTUMN, WINTER)",
+    ),
+    weather: Optional[str] = Query(
+        None,
+        description="Fator climático (SUNNY, LIGHT_RAIN, HEAVY_RAIN)",
+    ),
+    manual_gamma: Optional[float] = Query(
+        None,
+        ge=0.0,
+        le=100.0,
+        description="Override manual de gamma",
+    ),
 ) -> MacroFlowCurveResponse:
     """Retorna a série temporal completa de 24 horas para renderização em gráficos."""
+    _require_finite(step_minutes, "step_minutes")
+    _require_finite(gamma, "gamma")
+    _require_finite(manual_gamma, "manual_gamma")
+    parsed_dow = _parse_day_of_week(day_of_week)
+    effective_regime = regime if regime is not None else ("trimodal" if parsed_dow is not None else None)
+
     step_hours = step_minutes / 60.0
-    curve_data = _DEFAULT_SIMULATOR.generate_24h_curve(step_hours=step_hours, gamma=gamma, regime=regime)
-    points = [MacroFlowCurvePoint(**p) for p in curve_data]
-    
-    cfg = _DEFAULT_SIMULATOR.config
-    return MacroFlowCurveResponse(
-        step_hours=step_hours,
-        gamma_seasonality=gamma,
-        N_max_bairro=cfg.N_max_bairro,
-        N_min_bairro=cfg.N_min_bairro,
-        t_peak=cfg.t_peak,
-        sigma=cfg.sigma,
-        curve=points,
-    )
+    try:
+        curve_data = _DEFAULT_SIMULATOR.generate_24h_curve(
+            step_hours=step_hours,
+            gamma=gamma,
+            regime=effective_regime,
+            day_of_week=parsed_dow,
+            season=season,
+            weather=weather,
+            manual_gamma=manual_gamma,
+        )
+        points = [MacroFlowCurvePoint(**p) for p in curve_data]
+
+        cfg = _DEFAULT_SIMULATOR.config
+        eff_N_max = cfg.N_max_bairro
+        eff_N_min = cfg.N_min_bairro
+        regime_lower = (effective_regime or cfg.regime or "").lower().strip()
+        if regime_lower not in ("unimodal", "gaussian"):
+            if parsed_dow is not None:
+                preset = get_day_preset(parsed_dow)
+                eff_N_max = preset.get("N_max", eff_N_max)
+                eff_N_min = preset.get("N_min", eff_N_min)
+            elif regime_lower in ("weekday", "saturday", "sunday", "util", "sabado", "domingo", "semana"):
+                preset = get_day_preset(regime_lower)
+                eff_N_max = preset.get("N_max", eff_N_max)
+                eff_N_min = preset.get("N_min", eff_N_min)
+
+        if season is not None or weather is not None:
+            base_g = manual_gamma if manual_gamma is not None else gamma
+            eff_gamma = calculate_gamma_seasonality(season=season, weather=weather, manual_gamma=base_g)
+        elif manual_gamma is not None:
+            eff_gamma = float(manual_gamma)
+        else:
+            eff_gamma = gamma
+
+        return MacroFlowCurveResponse(
+            step_hours=step_hours,
+            gamma_seasonality=eff_gamma,
+            N_max_bairro=eff_N_max,
+            N_min_bairro=eff_N_min,
+            t_peak=cfg.t_peak,
+            sigma=cfg.sigma,
+            curve=points,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 # ==============================================================================
@@ -215,6 +383,7 @@ def get_markov_transition_matrix(
     """
     Retorna a matriz de transição estocástica P(t) e os pesos atratores alpha(t) para o horário (Doc 03).
     """
+    _require_finite(time_hours, "time_hours")
     dow = day_of_week if day_of_week is not None else 0
     p_mat, alphas = _DEFAULT_MARKOV_SIMULATOR.evaluate_transition_matrix(t_hours=time_hours, day_of_week=dow)
     return {

@@ -33,43 +33,50 @@ while True:
                 # Executa o gerador de projeto headless do QGIS para registrar a nova camada no projeto
                 gpkg_file = DATA_DIR / f"{active_table}.gpkg"
                 if not gpkg_file.exists():
-                    gpkg_file = DATA_DIR / "sensor_readings_demo.gpkg"
-                    
-                if gpkg_file.exists():
-                    print(f"[qgis_watcher] Atualizando projeto {QGIS_PROJECT} com a camada vetorial {active_table}...", flush=True)
-                    
-                    # 1. Executa o project_generator.py headless usando as bindings locais do QGIS no contêiner
-                    # O PYTHONPATH=/usr/share/qgis/python garante acesso ao qgis.core
-                    env = os.environ.copy()
-                    env["PYTHONPATH"] = "/usr/share/qgis/python"
-                    env["QT_QPA_PLATFORM"] = "offscreen"
-                    
-                    res = subprocess.run([
-                        "python3", 
-                        "/qgis_integration/qgis_bridge/project_generator.py",
-                        "--project", str(QGIS_PROJECT),
-                        "--gpkg", str(gpkg_file),
-                        "--table", active_table
-                    ], env=env, capture_output=True, text=True)
-                    
-                    if res.returncode == 0:
-                        print("[qgis_watcher] Camada registrada com sucesso no projeto QGIS.", flush=True)
-                    else:
-                        print(f"[qgis_watcher] ERRO ao registrar camada: {res.stderr}", flush=True)
-                        
-                    # 2. Executa o enable_wfs.py em seguida para habilitar o WFS OGC para a nova camada
-                    res_wfs = subprocess.run([
-                        "python3", 
-                        "/qgis_integration/qgis_bridge/enable_wfs.py",
-                        "--project", str(QGIS_PROJECT)
-                    ], capture_output=True, text=True)
-                    
-                    if res_wfs.returncode == 0:
-                        print("[qgis_watcher] WFS habilitado com sucesso para todas as camadas vetoriais.", flush=True)
-                    else:
-                        print(f"[qgis_watcher] ERRO ao habilitar WFS: {res_wfs.stderr}", flush=True)
-                
-                last_timestamp = current_timestamp
+                    print(
+                        f"[qgis_watcher] Aguardando GPKG para '{active_table}': {gpkg_file} ainda não existe.",
+                        flush=True,
+                    )
+                    time.sleep(2)
+                    continue
+
+                print(f"[qgis_watcher] Atualizando projeto {QGIS_PROJECT} com a camada vetorial {active_table}...", flush=True)
+
+                # 1. Executa o project_generator.py headless usando as bindings locais do QGIS no contêiner
+                # O PYTHONPATH=/usr/share/qgis/python garante acesso ao qgis.core
+                env = os.environ.copy()
+                env["PYTHONPATH"] = "/usr/share/qgis/python"
+                env["QT_QPA_PLATFORM"] = "offscreen"
+
+                res = subprocess.run([
+                    "python3",
+                    "/qgis_integration/qgis_bridge/project_generator.py",
+                    "--project", str(QGIS_PROJECT),
+                    "--gpkg", str(gpkg_file),
+                    "--table", active_table
+                ], env=env, capture_output=True, text=True)
+
+                if res.returncode == 0:
+                    print("[qgis_watcher] Camada registrada com sucesso no projeto QGIS.", flush=True)
+                else:
+                    print(f"[qgis_watcher] ERRO ao registrar camada: {res.stderr}", flush=True)
+
+                # 2. Executa o enable_wfs.py em seguida para habilitar o WFS OGC para a nova camada
+                res_wfs = subprocess.run([
+                    "python3",
+                    "/qgis_integration/qgis_bridge/enable_wfs.py",
+                    "--project", str(QGIS_PROJECT)
+                ], capture_output=True, text=True)
+
+                if res_wfs.returncode == 0:
+                    print("[qgis_watcher] WFS habilitado com sucesso para todas as camadas vetoriais.", flush=True)
+                else:
+                    print(f"[qgis_watcher] ERRO ao habilitar WFS: {res_wfs.stderr}", flush=True)
+
+                if res.returncode == 0 and res_wfs.returncode == 0:
+                    last_timestamp = current_timestamp
+                else:
+                    print(f"[qgis_watcher] Falha ao sincronizar '{active_table}'; manterá retry no próximo ciclo.", flush=True)
     except Exception as e:
         print(f"[qgis_watcher] Erro no loop do daemon: {e}", flush=True)
         

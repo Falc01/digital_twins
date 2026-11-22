@@ -58,10 +58,18 @@ def calculate_gaussian_pulse(
     Returns:
         float: Volume de público injetado pelo pulso no instante t.
     """
+    if not (
+        math.isfinite(current_time_hours)
+        and math.isfinite(peak_hour)
+        and math.isfinite(duration_hours)
+        and math.isfinite(magnitude)
+    ):
+        raise ValueError("Parâmetros de calculate_gaussian_pulse devem ser finitos.")
+
     if duration_hours <= 0.0 or magnitude <= 0.0:
         return 0.0
 
-    delta_t = current_time_hours - peak_hour
+    delta_t = ((current_time_hours - peak_hour + 12.0) % 24.0) - 12.0
     exponent = -(delta_t * delta_t) / (2.0 * duration_hours * duration_hours)
 
     if exponent < -40.0:
@@ -116,8 +124,12 @@ def apply_collective_saturation_damping(
     Fórmula:
       E_j_calibrado(t) = E_j(t) / (1.0 + E_j(t) / (damping_factor * N_j_max))
     """
+    if not math.isfinite(damping_factor) or damping_factor <= 0.0:
+        raise ValueError("damping_factor deve ser finito e estritamente positivo (> 0).")
     caps = np.asarray(node_capacities, dtype=np.float64)
     result = np.copy(np.asarray(vector_E, dtype=np.float64))
+    if not np.all(np.isfinite(result)) or not np.all(np.isfinite(caps)):
+        raise ValueError("vector_E e node_capacities devem conter apenas valores finitos.")
     for j in range(len(result)):
         if j < len(caps) and caps[j] > 0 and result[j] > 0.0:
             denom = 1.0 + (result[j] / (damping_factor * caps[j]))
@@ -159,6 +171,8 @@ def apply_carnaval_gate_inflow_limit(
     Returns:
         np.ndarray: Ingressos limitados pela capacidade física dos portais de segurança.
     """
+    if not math.isfinite(gate_cap) or gate_cap < 0.0:
+        raise ValueError("gate_cap deve ser finito e não-negativo (>= 0).")
     arr = np.asarray(inflow_vector, dtype=np.float64)
     return np.clip(arr, 0.0, gate_cap)
 
@@ -200,14 +214,20 @@ def calculate_itinerant_pulses(
     accum_dist_m = 0.0
 
     for k, node_j in enumerate(waypoints):
+        if node_j < 0:
+            raise ValueError(f"Waypoint inválido (índice negativo): {node_j}")
         if k > 0:
             step_dist = distance_per_step_m
             if distance_matrix is not None:
                 prev_node = waypoints[k - 1]
+                if prev_node < 0:
+                    raise ValueError(f"Waypoint inválido (índice negativo): {prev_node}")
                 try:
                     step_dist = float(distance_matrix[prev_node][node_j])
                 except (IndexError, TypeError, KeyError):
                     step_dist = distance_per_step_m
+            if not math.isfinite(step_dist) or step_dist < 0.0:
+                raise ValueError(f"Distância inválida entre waypoints: {step_dist}")
             accum_dist_m += step_dist
         tau_k = rule.peak_hour + (accum_dist_m / v_marcha_mh)
 
@@ -252,6 +272,7 @@ class EventsInjectionSimulator:
         default_node_capacities: Optional[List[int]] = None,
         calendar_path: str = DEFAULT_CALENDAR_PATH,
         agenda_path: str = DEFAULT_AGENDA_PATH,
+        seed: Optional[int] = None,
     ) -> None:
         """
         Inicializa o simulador de eventos com configurações e tabelas padrão.
@@ -259,21 +280,30 @@ class EventsInjectionSimulator:
         self.config = config or EventsInjectionConfig()
         self.calendar_path = calendar_path
         self.agenda_path = agenda_path
+        self._seed = seed
+        self._rng = np.random.default_rng(seed)
 
-        # Capacidades padrão de nós caso Canal A não seja fornecido (J = 4 por padrão)
+        # Capacidades padrão de nós caso Canal A não seja fornecido (J = 5 nós oficiais do Pelourinho)
         # Index 0: Elevador Lacerda (150)
         # Index 1: Praça da Sé (120)
         # Index 2: Ladeira do Carmo / Rosário (80)
-        # Index 3: Largo do Pelourinho (200)
+        # Index 3: Largo do Pelourinho (250)
+        # Index 4: Terreiro de Jesus (200)
         self.default_node_capacities = (
             default_node_capacities
             if default_node_capacities is not None
-            else [150, 120, 80, 200]
+            else [150, 120, 80, 250, 200]
         )
 
         self._calendar_rules: List[EventRule] = self._load_calendar_rules()
         self._agenda_events: List[EventRule] = self._load_agenda_events()
         self._spontaneous_events: List[Dict[str, Any]] = []
+
+    def reset_rng(self, seed: Optional[int] = None) -> None:
+        """Reinicializa o gerador aleatório interno para reprodutibilidade determinística."""
+        active_seed = self._seed if seed is None else seed
+        self._seed = active_seed
+        self._rng = np.random.default_rng(active_seed)
 
     def _load_calendar_rules(self) -> List[EventRule]:
         """Carrega regras do Modo 1 (Calendário Cultural Fixo) de arquivo JSON se existir."""
@@ -326,14 +356,15 @@ class EventsInjectionSimulator:
         Returns:
             EventsInjectionResponse: Payload contendo vetor E(t), nó a nó, eventos ativos e metadados.
         """
+        use_system_clock = current_time_hours is None
         now = datetime.now()
-        if current_time_hours is None:
+        if use_system_clock:
             current_time_hours = now.hour + (now.minute / 60.0) + (now.second / 3600.0)
 
         t_hours = float(current_time_hours % 24.0)
 
         if day_of_week is None:
-            day_of_week = now.weekday()
+            day_of_week = now.weekday() if use_system_clock else 0
 
         caps = (
             np.array(node_capacities, dtype=np.int32)
@@ -495,7 +526,7 @@ class EventsInjectionSimulator:
         # ======================================================================
         self._spontaneous_events = [
             event for event in self._spontaneous_events
-            if abs(t_hours - event["peak_hour"]) <= 3.0 * event["duration_hours"]
+            if abs(((t_hours - event["peak_hour"] + 12.0) % 24.0) - 12.0) <= 3.0 * event["duration_hours"]
         ]
 
         for spontaneous_event in self._spontaneous_events:
@@ -522,13 +553,13 @@ class EventsInjectionSimulator:
                         }
                     )
 
-        if self.config.enable_mode3 and (14.0 <= t_hours <= 18.0):
+        if self.config.enable_mode3 and J > 0 and (14.0 <= t_hours <= 18.0):
             active_now = any(
-                abs(t_hours - event["peak_hour"]) <= 3.0 * event["duration_hours"]
+                abs(((t_hours - event["peak_hour"] + 12.0) % 24.0) - 12.0) <= 3.0 * event["duration_hours"]
                 for event in self._spontaneous_events
             )
             if not active_now:
-                rng = np.random.default_rng(seed)
+                rng = np.random.default_rng(seed) if seed is not None else self._rng
                 u = rng.random()
                 if u <= self.config.monte_carlo_prob:
                     target_j = int(rng.integers(0, J))
@@ -575,10 +606,23 @@ class EventsInjectionSimulator:
         # Blindagem de Saturação Física e Amortecimento Coletivo (Fruin / Helbing / Weidmann)
         # ======================================================================
         carnaval_applied = bool(self.config.apply_carnaval_preset)
-        carnaval_meta = get_carnaval_preset_contract() if carnaval_applied else None
+        if carnaval_applied:
+            dfactor = (
+                float(self.config.damping_factor)
+                if "damping_factor" in self.config.model_fields_set
+                else 1.2
+            )
+            carnaval_meta = get_carnaval_preset_contract()
+            carnaval_meta["gamma_seasonality"] = float(self.config.carnaval_gamma_multiplier)
+            carnaval_meta["gate_inflow_cap"] = float(self.config.carnaval_gate_inflow_cap)
+            carnaval_meta["curfew_hours"] = float(self.config.carnaval_curfew_hours)
+            carnaval_meta["damping_factor"] = dfactor
+            carnaval_meta["peak_window"] = [20.0, float(self.config.carnaval_curfew_hours)]
+        else:
+            dfactor = float(self.config.damping_factor)
+            carnaval_meta = None
 
         if self.config.enable_collective_damping or carnaval_applied:
-            dfactor = 1.2 if carnaval_applied else self.config.damping_factor
             vector_E = apply_collective_saturation_damping(vector_E, caps, damping_factor=dfactor)
 
         # Prepara bônus detalhado nó a nó

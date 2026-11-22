@@ -39,9 +39,18 @@ def render_node_cards(
 
         with col:
             if is_gate:
+                flow = flows_map.get(name)
                 inflow = int(round(step_info.inflow_by_gate.get(name, 0.0)))
                 egress = int(round(step_info.egress_by_gate.get(name, 0.0)))
+                in_int = int(round(flow.inflow_pedestrians)) if flow else 0
+                out_int = int(round(flow.outflow_pedestrians)) if flow else 0
                 net = inflow - egress
+                evt = int(round(step_info.events_by_node.get(name, 0.0)))
+                evt_html = (
+                    f'<div style="font-size: 0.80rem; color: #F472B6;">🎭 <b>Evento (Doc 02):</b> +{evt}</div>'
+                    if evt > 0
+                    else ""
+                )
 
                 # Explicação dinâmica da atratividade do portão
                 if alpha_val >= 2.0:
@@ -64,8 +73,10 @@ def render_node_cards(
                         <hr style="border: none; border-top: 1px solid #334155; margin: 6px 0;" />
                         <div style="font-size: 0.83rem; color: #4ADE80;">🟢 <b>Entrada:</b> +{inflow} pess/ciclo</div>
                         <div style="font-size: 0.83rem; color: #F87171;">🔴 <b>Saída (Egress):</b> -{egress} pess/ciclo</div>
+                        <div style="font-size: 0.80rem; color: #CBD5E1;">🔄 <b>Interno:</b> +{in_int} / -{out_int}</div>
+                        {evt_html}
                         <div style="font-size: 0.83rem; color: {'#60A5FA' if net >= 0 else '#FBBF24'}; font-weight: bold; margin-top: 4px;">
-                            ⚖️ <b>Saldo Líquido:</b> {net:+d}
+                            ⚖️ <b>Saldo Portaria:</b> {net:+d}
                         </div>
                     </div>
                     """,
@@ -78,6 +89,12 @@ def render_node_cards(
                 chegaram = int(round(flow.inflow_pedestrians)) if flow else 0
                 partiram = int(round(flow.outflow_pedestrians)) if flow else 0
                 ficaram = int(round(flow.retained_pedestrians)) if flow else curr_pop
+                evt = int(round(step_info.events_by_node.get(name, 0.0)))
+                evt_html = (
+                    f'<div style="font-size: 0.83rem; color: #F472B6;">🎭 <b>Evento (Doc 02):</b> +{evt}</div>'
+                    if evt > 0
+                    else ""
+                )
 
                 # Explicação dinâmica da atratividade do POI
                 if alpha_val >= 2.5:
@@ -99,6 +116,7 @@ def render_node_cards(
                         <hr style="border: none; border-top: 1px solid #047857; margin: 6px 0;" />
                         <div style="font-size: 0.83rem; color: #6EE7B7;">↗️ <b>Chegaram de ruas:</b> +{chegaram}</div>
                         <div style="font-size: 0.83rem; color: #FCA5A5;">↘️ <b>Partiram p/ ruas:</b> -{partiram}</div>
+                        {evt_html}
                         <div style="font-size: 0.83rem; color: #FDE047; font-weight: bold; margin-top: 4px;">
                             ☕ <b>Permanência:</b> {ficaram}
                         </div>

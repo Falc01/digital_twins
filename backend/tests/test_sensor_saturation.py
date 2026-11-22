@@ -437,3 +437,107 @@ def test_api_get_direct_telemetry_for_leaflet():
     assert "timestamp_iso" in data
     assert "sensors" in data
     assert len(data["sensors"]) == 5
+
+
+def test_saturation_preserves_terreiro_saturday_event_node4():
+    """Regressão Doc 04: repassa node_capacities (5 nós) e day_of_week para não descartar Terreiro de Jesus."""
+    sim = SensorSaturationSimulator(seed=42)
+    res = sim.evaluate(current_time_hours=17.0, day_of_week=5, noise_method="NONE")
+    terreiro = res.sensors[4]
+    assert terreiro.sensor_id == "sensor_terreiro_jesus"
+    assert terreiro.raw_input > 100.0
+    assert terreiro.count > 100
+
+
+def test_saturation_forwards_day_of_week_to_macro_and_is_seeded():
+    """Regressão: day_of_week modula macro_sim e seed garante determinismo no Modo 3 às 15h30."""
+    from src.simulation.schemas import SensorSaturationRequest
+
+    sim_a = SensorSaturationSimulator(seed=42)
+    sim_b = SensorSaturationSimulator(seed=42)
+    res_a = sim_a.evaluate(current_time_hours=15.5, day_of_week=5, noise_method="NONE")
+    res_b = sim_b.evaluate(current_time_hours=15.5, day_of_week=5, noise_method="NONE")
+    assert res_a.vector_N_bruto == res_b.vector_N_bruto
+    assert res_a.vector_N_sensor == res_b.vector_N_sensor
+
+    req_sat = SensorSaturationRequest(current_time_hours=17.0, day_of_week=5, noise_method="NONE")
+    req_mon = SensorSaturationRequest(current_time_hours=17.0, day_of_week=0, noise_method="NONE")
+    res_sat = simulate_sensor_telemetry(request=req_sat)
+    res_mon = simulate_sensor_telemetry(request=req_mon)
+    assert res_sat.vector_N_bruto != res_mon.vector_N_bruto
+
+
+def test_saturation_domain_guards_and_clock_day_of_week_sync(monkeypatch):
+    """Regressão (AUD-027): guardas Richards/OU/discretização e sincronismo de dia da semana via relógio."""
+    from datetime import datetime as real_datetime
+
+    with pytest.raises(ValueError):
+        calculate_richards_saturation([10.0], [-50.0])
+    with pytest.raises(ValueError):
+        calculate_richards_saturation([10.0], [100.0], kappa=0.0)
+    with pytest.raises(ValueError):
+        calculate_richards_saturation([float("nan")], [100.0])
+    with pytest.raises(ValueError):
+        clip_and_discretize_sensor_readings([float("nan")], [0.0], [100.0])
+    with pytest.raises(ValueError):
+        generate_sensor_noise("UNIFORM", 2, uniform_range_R=-3.0)
+    with pytest.raises(ValueError):
+        generate_sensor_noise("GAUSSIAN", 2, gaussian_sigma=-1.0)
+    with pytest.raises(ValueError):
+        generate_sensor_noise("NONE", 0)
+    with pytest.raises(ValueError):
+        generate_sensor_noise("OU", 2, prev_state=np.array([float("nan"), 0.0]))
+
+    class _FakeSaturdayClock:
+        @classmethod
+        def now(cls):
+            return real_datetime(2026, 11, 21, 17, 0, 0)  # Sábado (weekday == 5)
+
+    monkeypatch.setattr("src.simulation.sensor_saturation.datetime", _FakeSaturdayClock)
+    sim_clock = SensorSaturationSimulator(seed=7)
+    res_clock = sim_clock.evaluate(noise_method="NONE")
+    res_explicit_sat = SensorSaturationSimulator(seed=7).evaluate(
+        current_time_hours=17.0, day_of_week=5, noise_method="NONE"
+    )
+    assert res_clock.vector_N_bruto == res_explicit_sat.vector_N_bruto
+
+
+def test_saturation_macro_day_of_week_cascade_and_shape_guards():
+    """Regressão (AUD-030/AUD-032): Doc 01 em SensorSaturation distingue Sábado vs Segunda e rejeita arrays não-1D."""
+    sim_mon = SensorSaturationSimulator(seed=42)
+    sim_sat = SensorSaturationSimulator(seed=42)
+    res_mon = sim_mon.evaluate(
+        current_time_hours=21.0,
+        day_of_week=0,
+        N_propagado=[0.0] * 5,
+        vector_E_eventos=[0.0] * 5,
+        noise_method="NONE",
+    )
+    res_sat = sim_sat.evaluate(
+        current_time_hours=21.0,
+        day_of_week=5,
+        N_propagado=[0.0] * 5,
+        vector_E_eventos=[0.0] * 5,
+        noise_method="NONE",
+    )
+    assert sum(res_sat.vector_N_bruto) > 0.0
+    assert sum(res_sat.vector_N_bruto) > sum(res_mon.vector_N_bruto)
+
+    with pytest.raises(ValueError):
+        generate_sensor_noise("OU", size=5, prev_state=np.zeros((5, 2)))
+    with pytest.raises(ValueError):
+        SensorSaturationSimulator().evaluate(N_bruto=100.0)
+    with pytest.raises(ValueError):
+        SensorSaturationSimulator().evaluate(N_propagado=[[10.0] * 5])
+    with pytest.raises(ValueError):
+        SensorSaturationSimulator().evaluate(
+            N_propagado=[10.0] * 5,
+            delta_N_rotina=[float("nan")] * 5,
+            vector_E_eventos=[0.0] * 5,
+        )
+    with pytest.raises(ValueError):
+        SensorSaturationSimulator().evaluate(
+            N_propagado=[10.0] * 5,
+            delta_N_rotina=[0.0] * 5,
+            vector_E_eventos=5.0,
+        )

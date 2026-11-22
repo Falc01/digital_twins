@@ -50,5 +50,10 @@ node_modules/
 apresentacao/
 scratch/
 
+# Lean 4 / Lake & Test Caches
+.lake/
+.hypothesis/
+.pytest_cache/
+
 
 

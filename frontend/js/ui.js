@@ -18,6 +18,14 @@ import { fetchStatus, patchSensorName, activateTable, deleteTable } from './api.
 /* ── ESTADO DA UI ────────────────────────────────────────────────── */
 export let selId = null;
 
+const escHtml = (v) => String(v ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+const escJs = (v) => escHtml(String(v ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+
 /* ── RELÓGIO ─────────────────────────────────────────────────────── */
 export function tick() {
   const n = new Date();
@@ -79,14 +87,18 @@ export function renderList() {
     const dotCls = s.st === 'alert' ? 'sda' : s.st === 'warning' ? 'sdw' : 'sdo';
     const hasVal = v !== undefined && v !== null && !isNaN(Number(v));
     const displayVal = hasVal ? v : 'N/A';
+    const sid = escHtml(s.id);
+    const sidJs = escJs(s.id);
+    const sname = escHtml(s.name);
+    const sblk = escHtml(s.blk);
 
-    return `<div class="si${selId === s.id ? ' sel' : ''}" id="si-${s.id}" onclick="window.__ui.selSensor('${s.id}')">
+    return `<div class="si${selId === s.id ? ' sel' : ''}" id="si-${sid}" onclick="window.__ui.selSensor('${sidJs}')">
       <span class="sd-dot ${dotCls}"></span>
       <div class="sn-info">
-        <div class="sn-name" title="${s.name}" style="font-weight:600">${s.name}</div>
-        <div class="sn-id">${s.id} · ${s.blk}</div>
+        <div class="sn-name" title="${sname}" style="font-weight:600">${sname}</div>
+        <div class="sn-id">${sid} · ${sblk}</div>
       </div>
-      <div class="sn-val" style="color:${col}">${displayVal}<span style="font-size:9px;color:var(--t2)">${u}</span></div>
+      <div class="sn-val" style="color:${col}">${escHtml(displayVal)}<span style="font-size:9px;color:var(--t2)">${escHtml(u)}</span></div>
     </div>`;
   }).join('');
 }
@@ -127,9 +139,9 @@ export function renderAttrBtns(attrs) {
       ? (validSensors.reduce((t, s) => t + Number(s.data[a]), 0) / validSensors.length).toFixed(1)
       : '0.0';
 
-    return `<button class="ab${a === attrActive ? ' on' : ''}" id="ab-${a}" onclick="window.__ui.setAttr('${a}')">
-      <span class="ab-lbl" title="${c.lbl}">${c.lbl}</span>
-      <span class="av">${avg}<span class="ab-unit">${c.unit}</span></span>
+    return `<button class="ab${a === attrActive ? ' on' : ''}" id="ab-${escHtml(a)}" onclick="window.__ui.setAttr('${escJs(a)}')">
+      <span class="ab-lbl" title="${escHtml(c.lbl)}">${escHtml(c.lbl)}</span>
+      <span class="av">${avg}<span class="ab-unit">${escHtml(c.unit)}</span></span>
     </button>`;
   }).join('');
 }
@@ -148,7 +160,7 @@ export function renderLegend() {
   if (!el) return;
 
   el.innerHTML = `
-    <div style="font-size:9px;color:var(--t2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:7px">${c.lbl} (${c.unit})</div>
+    <div style="font-size:9px;color:var(--t2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:7px">${escHtml(c.lbl)} (${escHtml(c.unit)})</div>
     <div id="leg-strip" style="height:7px;border-radius:4px;background:linear-gradient(to right,${c.colors.join(',')});margin-bottom:5px"></div>
     <div class="leg-lbl">
       <span class="leg-l">${c.min}</span>
@@ -192,13 +204,15 @@ export function initEditName(id) {
   if (!container) return;
 
   const currentName = container.textContent.trim();
-  container.innerHTML = `<input type="text" class="edit-input" id="inp-${id}" value="${currentName}" onkeydown="if(event.key==='Enter') window.__ui.saveName('${id}')">`;
+  const sid = escHtml(id);
+  const sidJs = escJs(id);
+  container.innerHTML = `<input type="text" class="edit-input" id="inp-${sid}" value="${escHtml(currentName)}" onkeydown="if(event.key==='Enter') window.__ui.saveName('${sidJs}')">`;
   document.getElementById(`inp-${id}`)?.focus();
 
   const btn = document.getElementById(`be-${id}`);
   if (btn) {
     btn.textContent = 'Salvar';
-    btn.setAttribute('onclick', `window.__ui.saveName('${id}')`);
+    btn.setAttribute('onclick', `window.__ui.saveName('${sidJs}')`);
   }
 }
 
@@ -229,7 +243,7 @@ export async function saveName(id) {
   const btn = document.getElementById(`be-${id}`);
   if (btn) {
     btn.textContent = 'Editar Nome';
-    btn.setAttribute('onclick', `window.__ui.initEditName('${id}')`);
+    btn.setAttribute('onclick', `window.__ui.initEditName('${escJs(id)}')`);
   }
 
   if (MKS[id]) MKS[id].mk.setPopupContent(puContent(MKS[id].s));
@@ -257,12 +271,15 @@ export function renderPendingList() {
   }
   
   gpEl.innerHTML = PENDING_SENSORS.map((s) => {
+    const sid = escHtml(s.id);
+    const sidJs = escJs(s.id);
+    const sname = escHtml(s.name);
     return `<div style="display:flex;align-items:center;justify-content:space-between;background:var(--bg2);padding:6px 8px;border-radius:4px;margin-bottom:2px;border:1px solid var(--bdr)">
       <div style="flex:1;min-width:0;margin-right:6px">
-        <div style="font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${s.name}">${s.name}</div>
-        <div style="font-family:var(--fm);font-size:9px;color:var(--t2)">${s.id}</div>
+        <div style="font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${sname}">${sname}</div>
+        <div style="font-family:var(--fm);font-size:9px;color:var(--t2)">${sid}</div>
       </div>
-      <button class="btn-edit" onclick="window.__ui.startDefinePosition('${s.id}')" style="padding:2px 6px;font-size:9px;white-space:nowrap">Definir Posição</button>
+      <button class="btn-edit" onclick="window.__ui.startDefinePosition('${sidJs}')" style="padding:2px 6px;font-size:9px;white-space:nowrap">Definir Posição</button>
     </div>`;
   }).join('');
 }
@@ -281,17 +298,19 @@ export function renderTablesList() {
     const isActive = tName === activeTable;
     const activeText = isActive ? 'Ativa' : 'Inativa';
     const activeColor = isActive ? 'var(--gn)' : 'var(--t2)';
+    const safeName = escHtml(tName);
+    const jsName = escJs(tName);
     const btnActiveHtml = isActive 
       ? `<span class="badge b-gn" style="font-size:8px;padding:1px 4px">ATIVADA</span>`
-      : `<button class="btn-edit" onclick="window.__ui.handleActivateTable('${tName}')" style="padding:2px 6px;font-size:9px">Ativar</button>`;
+      : `<button class="btn-edit" onclick="window.__ui.handleActivateTable('${jsName}')" style="padding:2px 6px;font-size:9px">Ativar</button>`;
       
     const btnDeleteHtml = isActive 
       ? `<span style="font-size:11px;color:var(--t2);opacity:0.5;margin-left:4px;cursor:not-allowed" title="Tabela ativa não pode ser excluída">🗑️</span>`
-      : `<span onclick="window.__ui.handleDeleteTable('${tName}')" style="font-size:11px;color:var(--rd);margin-left:6px;cursor:pointer;display:inline-block" title="Excluir tabela">🗑️</span>`;
+      : `<span onclick="window.__ui.handleDeleteTable('${jsName}')" style="font-size:11px;color:var(--rd);margin-left:6px;cursor:pointer;display:inline-block" title="Excluir tabela">🗑️</span>`;
 
     return `<div style="display:flex;align-items:center;justify-content:space-between;background:var(--bg2);padding:6px 8px;border-radius:4px;margin-bottom:2px;border:1px solid var(--bdr)">
       <div style="flex:1;min-width:0;margin-right:6px">
-        <div style="font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${isActive ? 'var(--cy)' : 'var(--t0)'}" title="${tName}">${tName}</div>
+        <div style="font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${isActive ? 'var(--cy)' : 'var(--t0)'}" title="${safeName}">${safeName}</div>
         <div style="font-size:9px;color:${activeColor}">${activeText}</div>
       </div>
       <div style="display:flex;align-items:center">

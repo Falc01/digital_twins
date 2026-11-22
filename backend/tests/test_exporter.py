@@ -159,6 +159,42 @@ def test_gpkg_creation_and_wal(tmp_path):
     print("✓ test_gpkg_creation_and_wal — GPKG criado em modo WAL com dados alfanuméricos")
 
 
+def test_gpkg_binary_header_spec(tmp_path):
+    """Valida cabeçalho OGC GeoPackageBinary (magic GP, flags 0x03, envelope XY e PRAGMAs)."""
+    import struct
+
+    t = _make_sensor_table()
+    gpkg_path = os.path.join(tmp_path, "sensores_spec.gpkg")
+    save_to_gpkg(gpkg_path, t)
+
+    conn = sqlite3.connect(gpkg_path)
+    try:
+        app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+        user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+        assert app_id == 0x47504B47
+        assert user_ver == 10200
+
+        blob = conn.execute("SELECT geom FROM sensores ORDER BY id LIMIT 1").fetchone()[0]
+        assert blob is not None
+        assert len(blob) == 61  # 8B GPKG header + 32B XY envelope + 21B WKB Point
+
+        magic, version, flags, srs_id, min_x, max_x, min_y, max_y = struct.unpack("<2sBBi4d", blob[:40])
+        assert magic == b"GP"
+        assert version == 0
+        assert flags == 0x03
+        assert srs_id == 4326
+        assert min_x == max_x == -38.501
+        assert min_y == max_y == -12.971
+
+        byte_order, wkb_type, lon, lat = struct.unpack("<BIdd", blob[40:61])
+        assert byte_order == 1
+        assert wkb_type == 1
+        assert lon == -38.501
+        assert lat == -12.971
+    finally:
+        conn.close()
+
+
 def test_export_csv_file(tmp_path):
     t = _make_sensor_table()
     path = export_csv(t, str(tmp_path))
@@ -216,6 +252,34 @@ def test_table_exporter_missing_table(tmp_path):
     ok = exporter.refresh()
     assert not ok, "Deveria retornar False para tabela inexistente"
     print("✓ TableExporter.refresh() — False para tabela inexistente")
+
+
+def test_gpkg_ogc_srs_and_wal_reader_lock_resilience(tmp_path):
+    """Regressão: semeia SRS OGC (-1, 0, 4326 + custom) e resiste a leitor SQLite WAL ativo."""
+    t = _make_sensor_table("lock_resilient")
+    gpkg_path = os.path.join(tmp_path, "lock_resilient.gpkg")
+    save_to_gpkg(gpkg_path, t, crs="EPSG:31984")
+
+    reader_conn = sqlite3.connect(gpkg_path)
+    try:
+        srs_ids = {
+            row[0]
+            for row in reader_conn.execute("SELECT srs_id FROM gpkg_spatial_ref_sys").fetchall()
+        }
+        assert {-1, 0, 4326, 31984}.issubset(srs_ids)
+
+        # Sobrescreve enquanto reader_conn mantém handle aberto no arquivo em WAL
+        t.new_row(device_id="S05", latitude=-12.972, longitude=-38.509, temperatura=27.0, ativo=True)
+        save_to_gpkg(gpkg_path, t, crs="EPSG:31984")
+    finally:
+        reader_conn.close()
+
+    verify_conn = sqlite3.connect(gpkg_path)
+    try:
+        count = verify_conn.execute('SELECT COUNT(*) FROM "lock_resilient"').fetchone()[0]
+        assert count == 5
+    finally:
+        verify_conn.close()
 
 
 # ─────────────────────────────────────────────

@@ -236,7 +236,7 @@ def calculate_gate_egress_probability(
 def compute_markov_matrix(
     dist_matrix: np.ndarray,
     alpha_vector: Sequence[float],
-    lambda_decay: float = 0.005,
+    lambda_decay: float = 0.015,
     retention_bias: float = 1.0,
     step_minutes: float = 5.0,
     dwell_time_minutes: float = 20.0,
@@ -259,23 +259,34 @@ def compute_markov_matrix(
     """
     d_mat = np.asarray(dist_matrix, dtype=np.float64)
     alphas = np.asarray(alpha_vector, dtype=np.float64)
-    j_nodes = d_mat.shape[0]
 
-    if d_mat.shape[0] != d_mat.shape[1]:
-        raise ValueError("A matriz de distâncias deve ser quadrada (J x J).")
+    if d_mat.ndim != 2 or d_mat.shape[0] != d_mat.shape[1] or d_mat.shape[0] == 0:
+        raise ValueError("A matriz de distâncias deve ser 2D quadrada e não vazia (J x J).")
+    if not np.all(np.isfinite(d_mat)) or np.any(d_mat < 0.0):
+        raise ValueError("A matriz de distâncias deve conter apenas valores finitos e não-negativos.")
+    j_nodes = d_mat.shape[0]
     if alphas.ndim != 1 or len(alphas) != j_nodes:
         raise ValueError(f"O vetor de atratividades deve ter dimensão igual a {j_nodes}.")
-    if np.any(alphas <= 0.0):
-        raise ValueError("Todos os valores de atratividade alpha_j devem ser estritamente positivos.")
-    if lambda_decay <= 0.0:
-        raise ValueError("A taxa de decaimento lambda_decay deve ser estritamente positiva.")
+    if not np.all(np.isfinite(alphas)) or np.any(alphas <= 0.0):
+        raise ValueError("Todos os valores de atratividade alpha_j devem ser finitos e estritamente positivos.")
+    if not math.isfinite(lambda_decay) or lambda_decay <= 0.0:
+        raise ValueError("A taxa de decaimento lambda_decay deve ser finita e estritamente positiva.")
+    if not math.isfinite(retention_bias) or retention_bias <= 0.0:
+        raise ValueError("O viés de permanência retention_bias deve ser finito e estritamente positivo.")
+    if not math.isfinite(kappa_creep) or kappa_creep <= 0.0:
+        raise ValueError("kappa_creep deve ser finito e estritamente positivo.")
+    if not math.isfinite(step_minutes) or step_minutes <= 0.0:
+        raise ValueError("step_minutes deve ser finito e estritamente positivo (> 0).")
+    if use_inertia:
+        if not math.isfinite(dwell_time_minutes) or dwell_time_minutes <= 0.0:
+            raise ValueError("dwell_time_minutes deve ser finito e estritamente positivo (> 0).")
 
     # Numerador gravitacional vetorizado: broadcast de alpha_j sobre a exponencial de distâncias
     spatial_decay = np.exp(-lambda_decay * d_mat)
     numerator = alphas[np.newaxis, :] * spatial_decay
 
     # Aplica o viés de permanência no mesmo logradouro se diferente de 1.0
-    if retention_bias != 1.0 and retention_bias > 0.0:
+    if retention_bias != 1.0:
         np.fill_diagonal(numerator, np.diag(numerator) * retention_bias)
 
     # Aplica máscara de adjacência topológica urbana (RF01 / Topologia de Rede)
@@ -283,26 +294,42 @@ def compute_markov_matrix(
         adj = np.asarray(adjacency_matrix, dtype=np.float64)
         if adj.shape != (j_nodes, j_nodes):
             raise ValueError(f"A matriz de adjacência deve ter dimensão ({j_nodes}, {j_nodes}).")
+        if not np.all(np.isfinite(adj)):
+            raise ValueError("A matriz de adjacência deve conter apenas valores finitos.")
         numerator = numerator * (adj > 0.0).astype(np.float64)
 
     # Normalização estocástica por linha: Denominador_i = sum_k Numerador_ik
     denominators = np.sum(numerator, axis=1, keepdims=True)
-    denominators = np.where(denominators <= 0.0, 1.0, denominators)
-    p_matrix = numerator / denominators
+    zero_rows = denominators[:, 0] <= 0.0
+    safe_denominators = np.where(denominators <= 0.0, 1.0, denominators)
+    p_matrix = numerator / safe_denominators
+    if np.any(zero_rows):
+        for i in np.flatnonzero(zero_rows):
+            p_matrix[i, i] = 1.0
 
     # Inércia temporal baseada no tempo médio de permanência e granularidade Δt
-    if use_inertia and dwell_time_minutes > 0.0 and step_minutes > 0.0:
+    if use_inertia:
         rho = math.exp(-step_minutes / dwell_time_minutes)
         p_inertial = (1.0 - rho) * p_matrix
         np.fill_diagonal(p_inertial, np.diag(p_inertial) + rho)
         p_matrix = p_inertial
 
     # Mecanismo de Saturação e Inércia Local ("Creep Flow" - Doc 03, Fruin/Helbing/Weidmann)
-    if current_state_N is not None and node_capacities is not None:
+    c_state: Optional[np.ndarray] = None
+    if current_state_N is not None:
         c_state = np.asarray(current_state_N, dtype=np.float64)
+        if c_state.ndim != 1 or len(c_state) != j_nodes:
+            raise ValueError(f"current_state_N deve ser um vetor 1D de tamanho {j_nodes}.")
+        if not np.all(np.isfinite(c_state)) or np.any(c_state < 0.0):
+            raise ValueError("current_state_N deve conter apenas contagens finitas e não-negativas.")
+    if c_state is not None and node_capacities is not None:
         c_caps = np.asarray(node_capacities, dtype=np.float64)
+        if c_caps.ndim != 1 or len(c_caps) != j_nodes:
+            raise ValueError(f"node_capacities deve ser um vetor 1D de tamanho {j_nodes}.")
+        if not np.all(np.isfinite(c_caps)) or np.any(c_caps < 0.0):
+            raise ValueError("node_capacities deve conter apenas capacidades finitas e não-negativas.")
         for i in range(j_nodes):
-            if i < len(c_state) and i < len(c_caps) and c_caps[i] > 0.0:
+            if c_caps[i] > 0.0:
                 n_curr = c_state[i]
                 n_cap = c_caps[i]
                 threshold = 0.85 * n_cap
@@ -327,9 +354,12 @@ def compute_markov_matrix(
     # Cadeia de Markov aberta: aplica taxas de egress nos nós de portão
     if egress_rates is not None:
         egress_arr = np.asarray(egress_rates, dtype=np.float64)
-        if len(egress_arr) == j_nodes:
-            survival = np.clip(1.0 - egress_arr, 0.0, 1.0)[:, np.newaxis]
-            p_matrix = p_matrix * survival
+        if egress_arr.ndim != 1 or len(egress_arr) != j_nodes:
+            raise ValueError(f"egress_rates deve ser 1D com dimensão igual a {j_nodes}.")
+        if not np.all(np.isfinite(egress_arr)) or np.any(egress_arr < 0.0) or np.any(egress_arr > 1.0):
+            raise ValueError("Todos os valores de egress_rates devem ser finitos e estar em [0, 1].")
+        survival = (1.0 - egress_arr)[:, np.newaxis]
+        p_matrix = p_matrix * survival
 
     return p_matrix
 
@@ -362,6 +392,10 @@ def propagate_flow(
             f"Dimensão incompatível: vetor N tem tamanho {len(n_vec)} e "
             f"matriz P tem dimensões {p_mat.shape}."
         )
+    if not np.all(np.isfinite(n_vec)):
+        raise ValueError("current_N deve conter apenas valores finitos.")
+    if not np.all(np.isfinite(p_mat)):
+        raise ValueError("transition_matrix deve conter apenas valores finitos.")
         
     # Álgebra linear: N_propagado = P^T * N_atual
     n_propagado = np.dot(p_mat.T, n_vec)
@@ -408,7 +442,7 @@ class MarkovCirculationSimulator:
         step_minutes: Optional[float] = None,
         enable_egress: Optional[bool] = None,
         use_inertia: Optional[bool] = None,
-        day_of_week: int = 0,
+        day_of_week: Optional[int] = None,
         current_state_N: Optional[Sequence[float]] = None,
         node_capacities: Optional[Sequence[float]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
@@ -418,10 +452,16 @@ class MarkovCirculationSimulator:
         Returns:
             Tuple[np.ndarray, np.ndarray]: (p_matrix, alpha_vector).
         """
-        if t_hours is None:
-            t_hours = current_system_hour()
-            
+        use_system_clock = t_hours is None
+        if use_system_clock:
+            now = datetime.now()
+            t_hours = now.hour + (now.minute / 60.0) + (now.second / 3600.0) + (now.microsecond / 3.6e9)
+            dow = day_of_week if day_of_week is not None else now.weekday()
+        else:
+            dow = day_of_week if day_of_week is not None else 0
         dt = step_minutes if step_minutes is not None else self.config.step_minutes
+        if not math.isfinite(dt) or dt <= 0.0:
+            raise ValueError("step_minutes deve ser finito e estritamente positivo (> 0).")
         egress_on = enable_egress if enable_egress is not None else self.config.enable_egress
         inertia_on = use_inertia if use_inertia is not None else self.config.use_inertia
             
@@ -436,13 +476,13 @@ class MarkovCirculationSimulator:
                 t_hours=t_hours,
                 base_alphas=self.base_alphas,
                 poi_types=self.poi_types,
-                day_of_week=day_of_week,
+                day_of_week=dow,
             )
             
         egress_rates = None
         if egress_on:
             egress_rates = [
-                calculate_gate_egress_probability(t_hours, self.config.base_egress_rate, dt, day_of_week=day_of_week)
+                calculate_gate_egress_probability(t_hours, self.config.base_egress_rate, dt, day_of_week=dow)
                 if p_type.upper() == "GATE" else 0.0
                 for p_type in self.poi_types
             ]
@@ -499,14 +539,26 @@ class MarkovCirculationSimulator:
         Returns:
             MarkovCirculationResponse: Payload com N_propagado, matriz P, fluxos nodais e N_bruto.
         """
-        if t_hours is None:
-            t_hours = current_system_hour()
+        use_system_clock = t_hours is None
+        if use_system_clock:
+            now = datetime.now()
+            t_hours = now.hour + (now.minute / 60.0) + (now.second / 3600.0) + (now.microsecond / 3.6e9)
+        else:
+            now = None
             
         dt = step_minutes if step_minutes is not None else self.config.step_minutes
+        if not math.isfinite(dt) or dt <= 0.0:
+            raise ValueError("step_minutes deve ser finito e estritamente positivo (> 0).")
         egress_on = enable_egress if enable_egress is not None else self.config.enable_egress
         inertia_on = use_inertia if use_inertia is not None else self.config.use_inertia
-        dow = day_of_week if day_of_week is not None else datetime.now().weekday()
+        if day_of_week is not None:
+            dow = day_of_week
+        elif now is not None:
+            dow = now.weekday()
+        else:
+            dow = 0
             
+        macro_dow = dow if (day_of_week is not None or use_system_clock) else None
         h = calculate_circadian_hour(t_hours)
         j_nodes = len(self.sensor_ids)
         
@@ -516,7 +568,7 @@ class MarkovCirculationSimulator:
                 current_time_hours=t_hours,
                 gamma_seasonality=gamma,
                 step_minutes=dt,
-                day_of_week=day_of_week,
+                day_of_week=macro_dow,
             )
             raw_n = macro_res.vector_N_rotina
             if len(raw_n) < j_nodes:
@@ -525,10 +577,12 @@ class MarkovCirculationSimulator:
                 n_init = np.array(raw_n[:j_nodes], dtype=np.float64)
         else:
             n_init = np.asarray(current_state_N, dtype=np.float64)
-            if len(n_init) != j_nodes:
+            if n_init.ndim != 1 or len(n_init) != j_nodes:
                 raise ValueError(
                     f"Vetor de estado N deve ter tamanho {j_nodes} (fornecido: {len(n_init)})."
                 )
+            if not np.all(np.isfinite(n_init)) or np.any(n_init < 0.0):
+                raise ValueError("current_state_N deve conter apenas contagens finitas e não-negativas.")
 
         # Avalia matriz P(t) e atratores
         caps = [node.max_capacity for node in self.config.nodes]
@@ -587,13 +641,15 @@ class MarkovCirculationSimulator:
             # 1. Taxa incremental do Doc 01
             if delta_N_rotina is not None:
                 d_rot = np.asarray(delta_N_rotina, dtype=np.float64)
+                if d_rot.ndim != 1 or not np.all(np.isfinite(d_rot)):
+                    raise ValueError("delta_N_rotina deve ser um vetor 1D com valores finitos.")
             else:
                 macro_dt = calculate_macro_flow(
                     current_time_hours=t_hours,
                     gamma_seasonality=gamma,
                     step_minutes=dt,
                     use_incremental=True,
-                    day_of_week=day_of_week,
+                    day_of_week=macro_dow,
                 )
                 raw_d = macro_dt.delta_N_rotina if macro_dt.delta_N_rotina else macro_dt.vector_N_rotina
                 d_rot = np.asarray(raw_d, dtype=np.float64)
@@ -605,11 +661,13 @@ class MarkovCirculationSimulator:
             # 2. Pulsos de eventos do Doc 02
             if vector_E_eventos is not None:
                 e_vec = np.asarray(vector_E_eventos, dtype=np.float64)
+                if e_vec.ndim != 1 or not np.all(np.isfinite(e_vec)):
+                    raise ValueError("vector_E_eventos deve ser um vetor 1D com valores finitos.")
             else:
                 caps = [node.max_capacity for node in self.config.nodes]
                 e_vec = calculate_events_injection(
                     current_time_hours=t_hours,
-                    day_of_week=day_of_week,
+                    day_of_week=dow,
                     node_capacities=caps,
                 )
             if len(e_vec) < j_nodes:

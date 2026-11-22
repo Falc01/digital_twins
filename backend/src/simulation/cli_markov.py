@@ -11,7 +11,9 @@ Uso:
 """
 
 import argparse
+from datetime import datetime
 import json
+import math
 import os
 import sys
 
@@ -91,6 +93,12 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.steps < 1:
+        print("Erro de parâmetro: --steps deve ser >= 1.", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(args.step_minutes) or args.step_minutes <= 0.0:
+        print("Erro de parâmetro: --step-minutes deve ser finito e > 0.", file=sys.stderr)
+        sys.exit(2)
     sim = MarkovCirculationSimulator()
 
     # Parse do vetor inicial opcional
@@ -136,7 +144,9 @@ def main():
     last_res = None
     all_steps = []
 
-    current_t = args.time if args.time is not None else 16.5
+    now = datetime.now()
+    current_t = args.time if args.time is not None else (now.hour + now.minute / 60.0)
+    cli_dow = now.weekday() if args.time is None else None
     for step in range(1, args.steps + 1):
         step_t = current_t + (step - 1) * (args.step_minutes / 60.0)
         res = sim.propagate(
@@ -147,6 +157,7 @@ def main():
             enable_egress=args.egress,
             use_inertia=args.inertia,
             include_raw_flow=args.bruto,
+            day_of_week=cli_dow,
         )
         last_res = res
         state = res.vector_N_propagado

@@ -88,9 +88,9 @@ def test_gaussian_bell_off_peak():
         gamma_seasonality=1.0,
     )
     assert h_t == 3.0
-    # Às 3h (distante 13.5h do pico 16.5h), a Gaussiana é exp(-(13.5)^2 / 18) ≈ exp(-10.125) ≈ 0.00004
-    # Portanto, N_bairro deve estar muito próximo de N_min (15.0)
-    assert pytest.approx(N_bairro, abs=0.1) == 15.0
+    # Distância circular em R/24Z: min(|3.0 - 16.5|, 24 - 13.5) = 10.5h -> exp(-(10.5)^2 / 18) ≈ 0.0021875
+    expected_circular = 15.0 + (300.0 - 15.0) * math.exp(-(10.5 ** 2) / 18.0)
+    assert pytest.approx(N_bairro, abs=1e-4) == expected_circular
 
 
 def test_seasonality_modulation():
@@ -209,7 +209,7 @@ class TestMacroFlowSubsystem(unittest.TestCase):
         self.assertAlmostEqual(vol, 300.0, places=4, msg="No ápice de 16h30, N_bairro deve ser 300.0")
 
     def test_circadian_midnight_baseline(self):
-        """Na madrugada (ex: 03h00), o volume deve convergir assintoticamente para N_min (15 pessoas)."""
+        """Na madrugada (ex: 03h00), o volume segue a Gaussiana circular periódica em R/24Z."""
         vol = calculate_bairro_volume(
             t_hours=3.0,
             gamma=1.0,
@@ -218,7 +218,8 @@ class TestMacroFlowSubsystem(unittest.TestCase):
             t_peak=16.5,
             sigma=3.0,
         )
-        self.assertAlmostEqual(vol, 15.0, delta=0.05, msg="Na madrugada (03h00), N_bairro deve estar próximo de N_min")
+        expected_circular = 15.0 + (300.0 - 15.0) * math.exp(-(10.5 ** 2) / 18.0)
+        self.assertAlmostEqual(vol, expected_circular, places=4, msg="Na madrugada (03h00), N_bairro deve seguir Gaussiana circular 24h")
 
     def test_conservation_of_flow_rf03(self):
         """RF03: A soma das alocações de pedestres de todos os portões deve ser exatamente N_bairro(t)."""
@@ -646,6 +647,207 @@ class TestMacroFlowSubsystem(unittest.TestCase):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def test_no_double_seasonality_and_no_manual_gamma_shadowing(self):
+        """Regressão Doc 01-B: evita aplicação dupla em modo multimodal e sombreamento por manual_gamma padrão."""
+        from src.simulation.macro_flow import calculate_bairro_population
+
+        pop_base = calculate_bairro_population(16.5, regime="trimodal")
+        pop_summer = calculate_bairro_population(16.5, regime="trimodal", season="SUMMER")
+        self.assertAlmostEqual(pop_summer.N_bairro, 1.50 * pop_base.N_bairro, delta=1e-4)
+
+        res_combined = calculate_macro_flow(16.5, gamma_seasonality=2.0, season="SUMMER")
+        self.assertAlmostEqual(res_combined.gamma_seasonality, 3.0, places=4)
+
+        res_default_cfg = calculate_macro_flow(16.5, gamma_seasonality=2.5, config=MacroFlowConfig())
+        self.assertAlmostEqual(res_default_cfg.gamma_seasonality, 2.5, places=4)
+
+    def test_custom_weights_and_24h_curve_config_consistency(self):
+        """Regressão: MacroFlowConfig preserva w_weights customizados, generate_24h_curve respeita config e sigma<=0 falha."""
+        from src.simulation.macro_flow import MacroFlowSimulator, calculate_bairro_population
+
+        cfg_weights = MacroFlowConfig(w_weights=[0.7, 0.2, 0.1, 0.0])
+        self.assertEqual(cfg_weights.w_weights, [0.7, 0.2, 0.1, 0.0])
+        self.assertAlmostEqual(cfg_weights.gates[0].gate_weight, 0.7)
+
+        sim = MacroFlowSimulator(MacroFlowConfig(day_of_week=5, season="SUMMER", regime="trimodal"))
+        curve = sim.generate_24h_curve(step_hours=0.5)
+        pt_1630 = next(p for p in curve if p["hour_formatted"] == "16:30")
+        eval_1630 = sim.evaluate(t_hours=16.5)
+        self.assertAlmostEqual(pt_1630["total_bairro_volume"], round(eval_1630.N_bairro, 2), places=2)
+
+        with self.assertRaises(ValueError):
+            calculate_bairro_population(12.0, sigma=0.0)
+        with self.assertRaises(ValueError):
+            calculate_bairro_population(12.0, regime="trimodal", peaks=[{"tau": 12.0, "sigma": 0.0, "weight": 0.5}])
+
+    def test_distribute_to_gates_float64_validation_and_exact_sum(self):
+        """Regressão (AUD-017/AUD-018): float64 não pula normalização/validação e NaN é rejeitado."""
+        import numpy as np
+        from pydantic import ValidationError
+        from src.simulation.macro_flow import distribute_to_gates
+        from src.simulation.schemas import MacroFlowRequest
+
+        res = distribute_to_gates(300.0, np.array([0.8, 0.8], dtype=np.float64))
+        self.assertAlmostEqual(float(np.sum(res)), 300.0, places=9)
+
+        with self.assertRaises(ValueError):
+            distribute_to_gates(300.0, np.array([-0.2, 1.2], dtype=np.float64))
+
+        cfg_near_one = MacroFlowConfig(w_weights=[0.45, 0.35, 0.20009, 0.0])
+        self.assertAlmostEqual(sum(cfg_near_one.w_weights), 1.0, places=12)
+
+        with self.assertRaises(ValidationError):
+            MacroFlowRequest(current_time_hours=float("nan"))
+
+    def test_circular_24h_continuity_curve_step_and_guards(self):
+        """Regressão (AUD-018/AUD-026): continuidade 24h na meia-noite, curva 288 pts e guardas NaN/Inf/step."""
+        from src.simulation.macro_flow import (
+            MacroFlowSimulator,
+            calculate_bairro_population,
+            calculate_circadian_hour,
+            calculate_multimodal_bairro_population,
+            normalize_gate_weights,
+        )
+
+        # 1. Continuidade exata na virada de meia-noite (unimodal e SATURDAY)
+        pop_sat_before = calculate_bairro_population(23.9999, day_of_week=5, regime="trimodal")
+        pop_sat_after = calculate_bairro_population(24.0, day_of_week=5, regime="trimodal")
+        self.assertLess(abs(pop_sat_before.N_bairro - pop_sat_after.N_bairro), 0.1)
+
+        pop_uni_before = calculate_bairro_population(23.9999)
+        pop_uni_after = calculate_bairro_population(24.0)
+        self.assertLess(abs(pop_uni_before.N_bairro - pop_uni_after.N_bairro), 0.1)
+
+        # 2. generate_24h_curve sem drift float64 no passo de 5 min (exatamente 288 pontos)
+        sim = MacroFlowSimulator()
+        curve_5m = sim.generate_24h_curve(step_hours=5.0 / 60.0)
+        self.assertEqual(len(curve_5m), 288)
+        self.assertEqual(curve_5m[0]["hour_formatted"], "00:00")
+        self.assertEqual(curve_5m[-1]["hour_formatted"], "23:55")
+
+        with self.assertRaises(ValueError):
+            sim.generate_24h_curve(step_hours=0.0)
+        with self.assertRaises(ValueError):
+            sim.generate_24h_curve(step_hours=float("nan"))
+
+        # 3. Guardas de NaN/Inf, step_minutes<=0, amplitude=None e regime="semana"
+        with self.assertRaises(ValueError):
+            normalize_gate_weights([float("nan"), 1.0])
+        with self.assertRaises(ValueError):
+            normalize_gate_weights([float("inf"), 1.0])
+        with self.assertRaises(ValueError):
+            calculate_circadian_hour(float("nan"))
+        with self.assertRaises(ValueError):
+            calculate_bairro_population(12.0, step_minutes=0.0)
+        with self.assertRaises(ValueError):
+            calculate_bairro_population(12.0, step_minutes=-5.0)
+        with self.assertRaises(ValueError):
+            calculate_bairro_population(float("nan"))
+        with self.assertRaises(ValueError):
+            calculate_multimodal_bairro_population(12.0, peaks=[{"tau": 12.0, "sigma": float("nan"), "weight": 0.5}])
+
+        pop_none_amp = calculate_multimodal_bairro_population(
+            12.0,
+            peaks=[{"tau": 12.0, "sigma": 1.5, "amplitude": None, "weight": 0.5}],
+        )
+        self.assertGreater(pop_none_amp.N_bairro, 15.0)
+
+        pop_semana = calculate_bairro_population(12.0, regime="semana")
+        pop_weekday = calculate_bairro_population(12.0, regime="weekday")
+        self.assertAlmostEqual(pop_semana.N_bairro, pop_weekday.N_bairro, places=6)
+
+    def test_malformed_macroflow_payloads_return_422_and_curve_matches_saturday(self):
+        """Regressão (AUD-022/AUD-028): payloads malformados retornam 422 (não 500) e /macroflow/curve é coerente."""
+        safe_client = TestClient(app, raise_server_exceptions=False)
+        malformed_payloads = [
+            {"config": {"gates": [{"nome_local": "Portao 1"}]}},
+            {"config": {"gates": [123]}},
+            {"config": {"gates": "invalid"}},
+            {"config": {"gates": None}},
+            {"config": {"w_weights": None}},
+            {"config": {"w_weights": [None]}},
+            {"config": {"gates": [{"sensor_id": 123, "nome_local": "A", "gate_weight": 1.0}]}},
+        ]
+        for bad_payload in malformed_payloads:
+            resp = safe_client.post("/api/v1/simulation/macroflow", json=bad_payload)
+            self.assertEqual(resp.status_code, 422, f"Payload deveria retornar 422, veio {resp.status_code}: {bad_payload}")
+
+        opt_none = safe_client.post("/api/v1/simulation/macroflow", json={"config": {"urban_gates": None}})
+        self.assertEqual(opt_none.status_code, 200)
+
+        curve_res = safe_client.get("/api/v1/simulation/macroflow/curve?day_of_week=5&season=SUMMER&weather=SUNNY")
+        self.assertEqual(curve_res.status_code, 200)
+        body = curve_res.json()
+        self.assertEqual(body["N_max_bairro"], 420)
+        self.assertEqual(body["N_min_bairro"], 25)
+        volumes = [pt["total_bairro_volume"] for pt in body["curve"]]
+        self.assertGreaterEqual(min(volumes), 37.0)
+        peak_pt = max(body["curve"], key=lambda pt: pt["total_bairro_volume"])
+        self.assertGreaterEqual(peak_pt["hour"], 20.0)
+
+    def test_day_of_week_without_regime_triggers_preset_and_guards(self):
+        """Regressão (AUD-030/AUD-031/AUD-033): day_of_week ativa preset sem exigir regime='trimodal' e guardas finitos."""
+        from src.simulation.macro_flow import (
+            MacroFlowSimulator,
+            calculate_macro_flow,
+            calculate_multimodal_bairro_population,
+        )
+
+        # 1. Entrypoints Python respeitam day_of_week quando regime é omitido
+        res_fn = calculate_macro_flow(21.5, day_of_week=5)
+        self.assertEqual(res_fn.regime, "trimodal")
+        self.assertGreater(res_fn.N_bairro_total, 380.0)
+
+        sim_default = MacroFlowSimulator()
+        res_eval = sim_default.evaluate(21.5, day_of_week=5)
+        self.assertEqual(res_eval.regime, "trimodal")
+        self.assertGreater(res_eval.N_bairro, 380.0)
+
+        sim_cfg = MacroFlowSimulator(MacroFlowConfig(day_of_week=5))
+        res_cfg = sim_cfg.evaluate(21.5)
+        self.assertEqual(res_cfg.regime, "trimodal")
+        self.assertGreater(res_cfg.N_bairro, 380.0)
+
+        curve_sat = sim_default.generate_24h_curve(step_hours=0.5, day_of_week=5)
+        pt_2130 = next(p for p in curve_sat if p["hour_formatted"] == "21:30")
+        self.assertGreater(pt_2130["total_bairro_volume"], 380.0)
+
+        # Regime unimodal explícito continua unimodal
+        self.assertLess(sim_default.evaluate(21.5, regime="unimodal", day_of_week=5).N_bairro, 120.0)
+        self.assertLess(
+            MacroFlowSimulator(MacroFlowConfig(regime="unimodal", day_of_week=5)).evaluate(21.5).N_bairro,
+            120.0,
+        )
+
+        # 2. API HTTP com config.day_of_week, validação 422 de day_of_week e proteção de overflow
+        safe_client = TestClient(app, raise_server_exceptions=False)
+        r_cfg = safe_client.post(
+            "/api/v1/simulation/macroflow",
+            json={"current_time_hours": 21.5, "config": {"day_of_week": 5}},
+        )
+        self.assertEqual(r_cfg.status_code, 200)
+        self.assertGreater(r_cfg.json()["total_bairro_volume"], 380.0)
+
+        r_bad_dow = safe_client.post("/api/v1/simulation/macroflow", json={"day_of_week": 99})
+        self.assertEqual(r_bad_dow.status_code, 422)
+
+        r_overflow = safe_client.get("/api/v1/simulation/macroflow/curve?manual_gamma=1e308&season=SUMMER")
+        self.assertEqual(r_overflow.status_code, 422)
+
+        # 3. Guardas AUD-031 (Fourier NaN, gamma<0 slope=0, amplitude negativa)
+        with self.assertRaises(ValueError):
+            calculate_multimodal_bairro_population(12.0, regime="fourier", fourier_beta0=float("nan"))
+
+        pop_neg_gamma = calculate_multimodal_bairro_population(12.0, gamma_seasonality=-1.0)
+        self.assertEqual(pop_neg_gamma.N_bairro, 0.0)
+        self.assertEqual(pop_neg_gamma.slope, 0.0)
+
+        with self.assertRaises(ValueError):
+            calculate_multimodal_bairro_population(
+                12.0,
+                peaks=[{"tau": 12.0, "sigma": 1.5, "amplitude": -500.0}],
+            )
 
 
 if __name__ == "__main__":

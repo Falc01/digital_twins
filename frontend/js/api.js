@@ -110,8 +110,8 @@ export async function fetchWFSSchema(typeName = 'sensores') {
  * Retorna: { tables: string[] }
  */
 export async function fetchTables() {
-  const res = await fetch(`${API_BASE}/tables`);
-  if (!res.ok) throw new Error(`HTTP ${res.status} em /api/v1/tables`);
+  const res = await fetch(`${API_BASE}/tables/`);
+  if (!res.ok) throw new Error(`HTTP ${res.status} em /api/v1/tables/`);
   return res.json();
 }
 

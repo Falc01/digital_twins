@@ -9,7 +9,7 @@
  *  - Executar autodescoberta WFS e injetar resultado em renderAttrBtns()
  */
 
-import { initMap, renderSensors, togLayer, activeLayers } from './map.js';
+import { initMap, renderSensors, togLayer, activeLayers, updateWmsGridLayer } from './map.js';
 import { fetchSensors, fetchStatus, fetchWFSSchema, fetchTables } from './api.js';
 import {
   renderList, renderAttrBtns, renderLegend,
@@ -194,11 +194,21 @@ export async function reloadData() {
     wfsAttrs = null;
   }
 
-  /* 5. Renderiza todos os componentes visuais */
+  /* 5. Reconcilia atributo ativo e camada WMS antes de renderizar */
+  const ignoredAttrs = ['id', 'created_at', 'geometry', 'geom', 'latitude', 'longitude', 'sensor_id', 'name', 'blk', 'st', 'ts'];
+  const availableAttrs = (wfsAttrs && wfsAttrs.length > 0)
+    ? wfsAttrs
+    : Object.keys(SENSORS[0]?.data ?? {}).filter((k) => !ignoredAttrs.includes(k.toLowerCase()));
+  if (availableAttrs.length > 0 && !availableAttrs.includes(attrActive)) {
+    attrActive = availableAttrs[0];
+  }
+  updateWmsGridLayer(activeTable);
+
+  /* 6. Renderiza todos os componentes visuais */
   renderSensors();
   renderList();
   renderPendingList();
-  renderAttrBtns(wfsAttrs);
+  renderAttrBtns(availableAttrs);
   renderLegend();
   renderTablesList();
   topStats();

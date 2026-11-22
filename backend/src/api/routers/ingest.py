@@ -17,7 +17,9 @@ from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 
 from src.api.dependencies import TableManagerDep
 from src.api.schemas import IngestResponse
+from dyntable.data._types import DynTableError
 from dyntable.logic.ingestors import IngestorFactory
+from dyntable.logic.table_manager import TableNotFoundError
 from shared.config import DEFAULT_INGEST_TABLE, DATA_DIR
 
 router = APIRouter(tags=["ingest"])
@@ -26,7 +28,7 @@ router = APIRouter(tags=["ingest"])
 @router.post("/upload", response_model=IngestResponse, summary="Ingerir arquivo Excel/CSV em tabela dinâmica")
 @router.post("/ingest", response_model=IngestResponse, summary="Ingerir arquivo Excel/CSV em tabela dinâmica")
 async def ingest_file(
-    file: UploadFile = File(..., description="Arquivo .xlsx ou .xls com os dados"),
+    file: UploadFile = File(..., description="Arquivo .xlsx ou .csv com os dados"),
     table_name: Optional[str] = Form(None, description="Nome da tabela (default: leituras ou nome do arquivo)"),
     mgr: TableManagerDep = None,
 ) -> IngestResponse:
@@ -34,8 +36,16 @@ async def ingest_file(
         raise HTTPException(status_code=400, detail="Nenhum arquivo enviado")
 
     ext = Path(file.filename).suffix.lower()
-    if ext not in (".xlsx", ".xls", ".csv"):
-        raise HTTPException(status_code=400, detail="Apenas arquivos Excel (.xlsx, .xls) ou CSV (.csv) são suportados por enquanto.")
+    if ext == ".xls":
+        raise HTTPException(
+            status_code=400,
+            detail="Formato .xls legado não é suportado; converta o arquivo para .xlsx ou .csv.",
+        )
+    if ext not in (".xlsx", ".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="Apenas arquivos Excel (.xlsx) ou CSV (.csv) são suportados.",
+        )
 
     # Nome da tabela
     final_table = (table_name or Path(file.filename).stem or DEFAULT_INGEST_TABLE).strip()
@@ -43,6 +53,7 @@ async def ingest_file(
         final_table = DEFAULT_INGEST_TABLE
 
     # Salvar temporariamente (o ingestor precisa de path no disco)
+    tmp_path: Optional[str] = None
     try:
         with NamedTemporaryFile(delete=False, suffix=ext) as tmp:
             content = await file.read()
@@ -69,25 +80,28 @@ async def ingest_file(
             print(f"[ingest] Falha na exportação imediata de {final_table} para CSV/GPKG: {e}")
 
         # Atualiza status/telemetria simples (arquivo no datalake)
-        _write_status(final_table, ingested)
+        _write_status(final_table, ingested, folder=mgr.folder)
 
         return IngestResponse(
             table=final_table,
             rows_ingested=ingested,
             timestamp=datetime.now().isoformat(timespec="seconds"),
         )
+    except (DynTableError, ValueError, TableNotFoundError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
     finally:
         # Limpa arquivo temporário
-        try:
-            Path(tmp_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
-def _write_status(table: str, rows: int) -> None:
+def _write_status(table: str, rows: int, folder: Optional[str] = None) -> None:
     """Escreve status.json simples no datalake (compatível com visão da arquitetura)."""
     import json
-    status_path = Path(DATA_DIR) / "status.json"
+    status_path = Path(folder or DATA_DIR) / "status.json"
     data = {
         "ultima_atualizacao": datetime.now().isoformat(timespec="seconds"),
         "status": "pendente",

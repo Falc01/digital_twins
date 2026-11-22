@@ -76,7 +76,11 @@ def main():
     sim = MacroFlowSimulator()
 
     if args.curve:
-        curve = sim.generate_24h_curve(step_hours=args.step, gamma=args.gamma, regime=args.regime)
+        try:
+            curve = sim.generate_24h_curve(step_hours=args.step, gamma=args.gamma, regime=args.regime)
+        except ValueError as exc:
+            print(f"Erro de parâmetro: {exc}", file=sys.stderr)
+            sys.exit(2)
         if args.json:
             print(json.dumps(curve, indent=2, ensure_ascii=False))
         else:
@@ -90,7 +94,11 @@ def main():
             print("=" * 60)
         return
 
-    result = sim.evaluate(t_hours=args.time, gamma=args.gamma, step_minutes=args.step_minutes, regime=args.regime)
+    try:
+        result = sim.evaluate(t_hours=args.time, gamma=args.gamma, step_minutes=args.step_minutes, regime=args.regime)
+    except ValueError as exc:
+        print(f"Erro de parâmetro: {exc}", file=sys.stderr)
+        sys.exit(2)
 
     if args.json:
         data = result.to_response()

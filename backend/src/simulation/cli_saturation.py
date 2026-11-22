@@ -12,7 +12,9 @@ Uso:
 """
 
 import argparse
+from datetime import datetime
 import json
+import math
 import os
 import sys
 
@@ -108,6 +110,12 @@ def main():
     )
 
     args = parser.parse_args()
+    if not math.isfinite(args.step_minutes) or args.step_minutes <= 0.0:
+        print("Erro de parâmetro: --step-minutes deve ser finito e > 0.", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(args.step_hours) or args.step_hours <= 0.0:
+        print("Erro de parâmetro: --step-hours deve ser finito e > 0.", file=sys.stderr)
+        sys.exit(2)
 
     # Monta configuração
     richards_cfg = RichardsSaturationConfig(
@@ -228,7 +236,16 @@ def main():
     if args.matrix:
         from src.simulation.markov_circulation import MarkovCirculationSimulator
         m_sim = MarkovCirculationSimulator()
-        p_mat, alphas = m_sim.evaluate_transition_matrix(t_hours=t_h)
+        matrix_dow = (
+            args.weekday
+            if args.weekday is not None
+            else (datetime.now().weekday() if args.time is None else 0)
+        )
+        p_mat, alphas = m_sim.evaluate_transition_matrix(
+            t_hours=t_h,
+            step_minutes=args.step_minutes,
+            day_of_week=matrix_dow,
+        )
         print("\n🎲 MATRIZ ESTOCÁSTICA DE TRANSIÇÃO DE MARKOV P(t):")
         print("=" * 82)
         print(f"Horário Virtual: {hh:02d}h{mm:02d} ({t_h:.2f} h) | Decaimento Espacial λ_d: {m_sim.config.lambda_decay} m^-1")

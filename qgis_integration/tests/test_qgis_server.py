@@ -11,7 +11,8 @@ logger = logging.getLogger("qgis_server_tester")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # Configurações do servidor a serem testadas (prioriza variáveis do Docker/Ambiente)
-QGIS_SERVER_URL = os.getenv("QGIS_SERVER_URL", "http://localhost:8010")
+QGIS_SERVER_URL = os.getenv("QGIS_SERVER_URL", "http://localhost:8080/wms")
+QGIS_WFS_URL = os.getenv("QGIS_WFS_URL", "http://localhost:8080/wfs")
 # Caminho interno do projeto QGIS no container
 QGIS_PROJECT_PATH_CONTAINER = os.getenv("QGIS_PROJECT_PATH", "/infra/dados/projeto_iot.qgz")
 
@@ -104,7 +105,7 @@ def test_wfs_getfeature() -> None:
         "MAP": QGIS_PROJECT_PATH_CONTAINER
     }
     
-    status, body, content_type = run_http_request(QGIS_SERVER_URL, params)
+    status, body, content_type = run_http_request(QGIS_WFS_URL, params)
     
     assert status == 200, f"WFS GetFeature falhou. Status: {status}. Response: {body[:300].decode('utf-8', errors='ignore')}"
     assert "json" in str(content_type).lower(), f"Expected JSON Content-Type, got {content_type}"
