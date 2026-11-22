@@ -21,7 +21,10 @@ from src.simulation.markov_circulation import (
     propagate_flow,
 )
 from src.simulation.events_injection import apply_collective_saturation_damping
-from src.simulation.macro_flow import calculate_gamma_seasonality
+from src.simulation.macro_flow import calculate_gamma_seasonality, calculate_macro_flow
+from src.simulation.rollout import RolloutSimulationEngine
+from src.simulation.schemas import MacroFlowConfig
+from src.simulation.sensor_saturation import calculate_richards_saturation
 
 
 # ==============================================================================
@@ -220,3 +223,102 @@ def test_hypothesis_effective_gamma_strictly_positive(
     g_eff = calculate_gamma_seasonality(season=season, weather=weather, manual_gamma=manual_gamma)
     assert g_eff > 0.0, f"Gamma efetivo deve ser estritamente positivo: {g_eff}"
     assert math.isfinite(g_eff), "Gamma efetivo deve ser finito"
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    raw_w1=st.floats(min_value=0.01, max_value=10.0),
+    raw_w2=st.floats(min_value=0.01, max_value=10.0),
+    raw_w3=st.floats(min_value=0.01, max_value=10.0),
+    t_hours=st.floats(min_value=0.0, max_value=23.9),
+    gamma=st.floats(min_value=0.1, max_value=3.0),
+)
+def test_hypothesis_five_node_gate_partition(
+    raw_w1: float,
+    raw_w2: float,
+    raw_w3: float,
+    t_hours: float,
+    gamma: float,
+):
+    """
+    Hypothesis: Para quaisquer pesos normalizados de 3 GATEs + 2 POIs (w4=w5=0),
+    a soma do vetor delta_N_rotina nos 5 nós conserva delta_N_bairro e os POIs recebem 0.0.
+    Espelha: `theorem five_node_gate_partition_conserved` em Lean 4.
+    """
+    total_w = raw_w1 + raw_w2 + raw_w3
+    w1, w2, w3 = raw_w1 / total_w, raw_w2 / total_w, raw_w3 / total_w
+    cfg = MacroFlowConfig(w_weights=[w1, w2, w3, 0.0, 0.0], regime="trimodal", day_of_week=5)
+    res = calculate_macro_flow(
+        current_time_hours=t_hours,
+        gamma_seasonality=gamma,
+        config=cfg,
+        use_incremental=True,
+    )
+    assert len(res.delta_N_rotina) == 5
+    assert abs(sum(res.delta_N_rotina) - res.delta_N_bairro) < 1e-6
+    assert res.delta_N_rotina[3] == 0.0
+    assert res.delta_N_rotina[4] == 0.0
+
+
+# ==============================================================================
+# 4. Invariantes dos Módulos 04 & 05: Richards Zero-Anchor e Balanço Telescópico
+# ==============================================================================
+
+@settings(max_examples=100, deadline=None)
+@given(
+    n_max=st.integers(min_value=50, max_value=2000),
+    kappa=st.floats(min_value=0.005, max_value=0.05),
+    n_bruto=st.floats(min_value=0.0, max_value=50000.0),
+)
+def test_hypothesis_richards_zero_anchor_and_capacity_bounds(
+    n_max: int,
+    kappa: float,
+    n_bruto: float,
+):
+    """
+    Hypothesis: Com zero_anchored=True, R(0) == 0.0 (zero pedestres fantasmas)
+    e qualquer entrada finita não-negativa permanece estritamente em [0, N_max].
+    Espelha: `theorem richards_zero_anchor_at_origin` em Lean 4.
+    """
+    s_zero = calculate_richards_saturation([0.0], [n_max], kappa=kappa, zero_anchored=True)
+    assert abs(float(s_zero[0])) < 1e-12
+
+    s_val = calculate_richards_saturation([n_bruto], [n_max], kappa=kappa, zero_anchored=True)
+    val = float(s_val[0])
+    assert math.isfinite(val)
+    assert 0.0 <= val <= float(n_max)
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    gamma=st.floats(min_value=0.1, max_value=3.0),
+    step_minutes=st.sampled_from([5.0, 15.0, 30.0, 60.0]),
+    init_pop=st.lists(st.floats(min_value=0.0, max_value=200.0), min_size=5, max_size=5),
+    start_hour=st.floats(min_value=6.0, max_value=18.0),
+)
+def test_hypothesis_rollout_telescoping_mass_balance(
+    gamma: float,
+    step_minutes: float,
+    init_pop: list,
+    start_hour: float,
+):
+    """
+    Hypothesis: Em rollouts multi-passo com gamma e passo arbitrários, o balanço de massa
+    telescópico satisfaz final_population == sum(init_pop) + cum_inflow - cum_egress.
+    Espelha: `theorem rollout_two_step_telescoping_conservation` em Lean 4.
+    """
+    eng = RolloutSimulationEngine(
+        regime="trimodal",
+        gamma=gamma,
+        day_of_week=5,
+        enable_events=False,
+    )
+    summary = eng.run_batch(
+        start_hour=start_hour,
+        end_hour=start_hour + 3.0,
+        step_minutes=step_minutes,
+        initial_population=init_pop,
+    )
+    expected_final = sum(init_pop) + summary.cumulative_inflow - summary.cumulative_egress
+    assert abs(summary.final_population - expected_final) < 1e-6
+    assert abs(summary.net_city_balance - (summary.cumulative_inflow - summary.cumulative_egress)) < 1e-6

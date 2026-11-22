@@ -42,4 +42,25 @@ theorem effective_gamma_neutral
     (gamma_manual * 1) * 1 = gamma_manual := by
   rw [Rat.mul_one, Rat.mul_one]
 
+/--
+  Teorema 4: Conservação na Malha Oficial de 5 Nós do Pelourinho (3 GATEs + 2 POIs internos).
+  Mesmo com os 2 POIs internos recebendo peso de entrada rotineira nulo (w4 = 0, w5 = 0),
+  a soma do vetor de ingresso rotineiro nos portões conserva exatamente ΔN.
+-/
+theorem five_node_gate_partition_conserved
+    (delta_N w1 w2 w3 : Rat)
+    (h_weights : w1 + w2 + w3 = 1) :
+    (w1 * delta_N) + (w2 * delta_N) + (w3 * delta_N) + (0 * delta_N) + (0 * delta_N) = delta_N := by
+  rw [Rat.zero_mul, Rat.add_zero, Rat.add_zero]
+  exact gate_influx_partition_conserved delta_N w1 w2 w3 h_weights
+
+/--
+  Teorema 5: Contrato de Override do Preset Carnaval (Doc 02 / Fix 2).
+  Quando o preset Carnaval fixa γ_manual = 5/2 (2.50x) sob condições neutras,
+  o multiplicador efetivo resulta exatamente em 5/2.
+-/
+theorem carnaval_gamma_override :
+    ((5 / 2 : Rat) * 1) * 1 = (5 / 2 : Rat) := by
+  exact effective_gamma_neutral (5 / 2 : Rat)
+
 end Pelourinho.MacroFlow

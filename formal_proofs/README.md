@@ -27,10 +27,11 @@ formal_proofs/
 ├── README.md                          # Este documento científico
 ├── PelourinhoProofs.lean              # Ponto de entrada da biblioteca
 └── PelourinhoProofs/
-    ├── Basic.lean                     # Agregação dos teoremas
-    ├── MacroFlow.lean                 # Doc 01: Não-negatividade basal e partição de portões
-    ├── EventDamping.lean              # Doc 02: Limitação estrita do amortecimento logístico
-    └── MarkovCirculation.lean         # Doc 03: Invariante de Markov, Creep Flow e Egress
+    ├── Basic.lean                       # Agregação dos teoremas (Docs 01–05)
+    ├── MacroFlow.lean                   # Doc 01: Partição de portões (5 nós) e multiplicador γ
+    ├── EventDamping.lean                # Doc 02: Amortecimento logístico e ponto fixo
+    ├── MarkovCirculation.lean           # Doc 03: Invariante de Markov, Creep Flow, Nó Isolado e Inércia
+    └── SensorSaturationAndRollout.lean  # Docs 04 & 05: Ancoragem em zero e conservação telescópica
 ```
 
 ---
@@ -38,20 +39,29 @@ formal_proofs/
 ## 🧮 3. Teoremas Formalizados
 
 ### 3.1. Doc 01: Macro-Fluxo Circadiano (`MacroFlow.lean`)
-* `bairro_population_bounded_below`: $\forall t, N_{\text{bairro}}(t) \ge N_{\min} \ge 0$;
-* `gate_influx_partition_conserved`: $\sum_{g} w_g \Delta N = \Delta N$ sob $\sum w_g = 1$;
-* `effective_gamma_strictly_positive`: $\gamma_{\text{efetivo}} > 0$ se $\gamma_{\text{manual}}, \gamma_{\text{estação}}, \omega_{\text{clima}} > 0$.
+* `gate_influx_partition_conserved`: $\sum_{g=1}^{3} w_g \Delta N = \Delta N$ sob $\sum w_g = 1$;
+* `five_node_gate_partition_conserved`: conservação exata na malha oficial de 5 nós (3 GATEs + 2 POIs com $w_4 = w_5 = 0$);
+* `effective_gamma_associative`: associatividade de $(\gamma_{\text{manual}} \cdot \gamma_{\text{estação}}) \cdot \omega_{\text{clima}}$;
+* `effective_gamma_neutral`: neutralidade basal ($\gamma_{\text{estação}} = \omega_{\text{clima}} = 1 \implies \gamma_{\text{efetivo}} = \gamma_{\text{manual}}$);
+* `carnaval_gamma_override`: contrato explícito de override $\gamma_{\text{manual}} = 5/2 = 2.50$.
 
 ### 3.2. Doc 02: Blindagem de Eventos e Carnaval (`EventDamping.lean`)
 * `damping_zero`: $E = 0 \implies E_{\text{calibrado}} = 0$;
-* `damping_nonneg`: $\forall E \ge 0, E_{\text{calibrado}} \ge 0$;
-* `damping_upper_bound`: $\forall E \ge 0, E_{\text{calibrado}} < D \cdot N_{j, \max}$ (provando que mesmo com $E \to \infty$ a superlotação física é impossível).
+* `damping_product_form`: forma fatorada canônica de atenuação;
+* `damping_fixed_point_half_capacity`: em $E = D \cdot N_{\max}$, a injeção atenua exatamente para $(D \cdot N_{\max})/2$;
+* `damping_algebraic_identity`: identidade algébrica de inversão $(1 + E / (D \cdot N_{\max})) \cdot E_{\text{calibrado}} = E$.
 
 ### 3.3. Doc 03: Circulação Markoviana e Saídas (`MarkovCirculation.lean`)
 * `row_stochastic_with_egress`: $\forall i, \sum_j P_{ij} + P_{i, \text{egress}} = 1$;
-* `transition_prob_nonneg`: $\forall i, j, P_{ij} \ge 0$;
-* `creep_flow_row_conservation`: preservação estrita de $\sum_j P_{ij} = 1$ sob o aumento de inércia $P_{ii}$ quando $N_i > 0.85 N_{j, \max}$;
-* `pedestrian_mass_balance_two_nodes`: $N_{\text{propagado}} + N_{\text{egress}} = N_{\text{inicial}}$.
+* `pedestrian_mass_balance_single_node`: $N_{\text{propagado}} + N_{\text{egress}} = N_{\text{inicial}}$;
+* `creep_flow_conservation`: preservação estrita de $\sum_j P_{ij} = 1$ sob reponderação $p_{\text{effective}}$;
+* `isolated_node_no_egress_self_retention`: nó isolado sem evasão força $P_{ii} = 1$ (100% retenção);
+* `temporal_inertia_convex_combination`: combinação convexa da inércia temporal $(1 - \beta) P_{\text{Huff}} + \beta I$ preserva soma unitária.
+
+### 3.4. Docs 04 & 05: Saturação de Richards e Balanço Telescópico (`SensorSaturationAndRollout.lean`)
+* `richards_zero_anchor_at_origin`: $R_{\text{anchored}}(0) = R(0) - R(0) = 0$ (zero pedestres fantasmas);
+* `rollout_single_step_mass_conservation`: $\Delta N_{\text{passo}} = \text{in} + \text{evt} - \text{out}$;
+* `rollout_two_step_telescoping_conservation`: conservação telescópica exata $t_0 \to t_1 \to t_2$ sem criação nem perda espúria de massa.
 
 ---
 
