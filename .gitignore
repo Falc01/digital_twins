@@ -16,7 +16,7 @@ venv.bak/
 # Antigravity/Gemini (Arquivos de log e cache)
 .antigravity/
 .gemini/
-.agents/memory/
+.agents/
 
 # IDEs
 .vscode/
